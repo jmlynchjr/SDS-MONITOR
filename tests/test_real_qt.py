@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+CHECK_SECONDS = 480          # 1.2.13: a slower PC (or a Raspberry Pi) gets longer
 
 
 def qt_available():
@@ -24,8 +25,16 @@ def run_check(stub=False):
     env = dict(os.environ)
     if stub:
         env["SDS100_STUB_CHECK"] = "1"
-    result = subprocess.run([sys.executable, str(HERE / "real_qt_check.py")], capture_output=True, text=True,
-                            env=env, timeout=300)
+    try:
+        result = subprocess.run([sys.executable, str(HERE / "real_qt_check.py")], capture_output=True, text=True,
+                                env=env, timeout=CHECK_SECONDS)
+    except subprocess.TimeoutExpired as exc:          # 1.2.13: say where it got to
+        err = exc.stderr or ""
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", "replace")
+        tail = "\n".join(err.splitlines()[-12:]) or "(nothing written)"
+        return 1, {"errors": [f"The check didn't finish in {CHECK_SECONDS} s. Its last steps (time since start):"
+                              f"\n{tail}"], "triggered": 0}
     lines = [l for l in result.stdout.splitlines() if l.startswith("{")]
     report = json.loads(lines[-1]) if lines else {"errors": [result.stdout[-3000:] + result.stderr[-3000:]]}
     return result.returncode, report

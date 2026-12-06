@@ -162,7 +162,7 @@ class WorkerTests(unittest.TestCase):
                 SimpleNamespace(text=" Ten four.", start=4, end=5, no_speech_prob=0.1, avg_logprob=-0.2, words=None)]
         text, words = tw.clean(segs)
         self.assertEqual(text, "Engine 12 copy. Ten four.")
-        self.assertEqual(words[0], [0.5, 0.9, " Engine"])
+        self.assertEqual(words[0][:3], [0.5, 0.9, " Engine"])      # 1.2.14: then how sure the engine was
         self.assertEqual(words[-1], [4, 5, " Ten four."])
         self.assertEqual(tw.clean([SimpleNamespace(text="Thank you.", start=0, end=1, words=[])]), ("", []))
 

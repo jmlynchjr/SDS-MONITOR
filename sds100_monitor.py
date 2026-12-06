@@ -17,8 +17,10 @@ import math
 import os
 import queue
 import re
+import weakref
 import select
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -38,7 +40,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.2.0"
+VERSION = "1.2.16"
 
 # Qt 6.10's new PipeWire audio backend can crash the program while it lists audio devices at
 # start (segmentation fault inside PipeWire, seen with Qt 6.10.2 / PipeWire 1.6.2; it also prints
@@ -47,17 +49,18 @@ VERSION = "1.2.0"
 os.environ.setdefault("QT_AUDIO_BACKEND", "pulseaudio")
 import serial
 import serial.tools.list_ports
-from PyQt6.QtCore import QObject, QThread, pyqtSignal, QSettings, Qt, QRectF, QPointF, QTimer, QUrl, QEvent, QProcess, QProcessEnvironment, QMarginsF, QT_VERSION_STR, PYQT_VERSION_STR
+from PyQt6.QtCore import QObject, QThread, pyqtSignal, QSettings, Qt, QRect, QRectF, QPointF, QTimer, QUrl, QEvent, QProcess, QSize, QProcessEnvironment, QMarginsF, QT_VERSION_STR, PYQT_VERSION_STR
 from PyQt6.QtGui import (QPainter, QColor, QPen, QBrush, QFont, QIcon, QDesktopServices,
-                         QImage, QPolygonF, QCursor, QTextCursor, QKeySequence, QTextDocument, QPdfWriter, QPageSize, QPageLayout)
+                         QImage, QPixmap, QPolygonF, QFontMetricsF, QFontDatabase, QRegion, QPainterPath, QLinearGradient, QCursor, QTextCursor, QTextCharFormat, QKeySequence, QTextDocument, QPdfWriter, QPageSize, QPageLayout)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout,
     QHBoxLayout, QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView,
-    QComboBox, QProgressBar, QSpinBox, QMessageBox, QGroupBox, QScrollArea,
+    QComboBox, QProgressBar, QSpinBox, QMessageBox, QGroupBox, QScrollArea, QScrollBar,
     QDockWidget, QSizePolicy, QSplitter, QAbstractItemView, QLineEdit, QDialog,
     QFileDialog, QMenu, QTextEdit, QTabBar, QCheckBox, QToolTip, QSlider,
     QTabWidget, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
-    QInputDialog, QSystemTrayIcon, QDoubleSpinBox, QFormLayout, QDialogButtonBox, QTextBrowser, QFrame
+    QInputDialog, QSystemTrayIcon, QDoubleSpinBox, QFormLayout, QDialogButtonBox, QTextBrowser, QFrame,
+    QSizeGrip
 )
 try:
     # PC audio capture needs Qt Multimedia (Kubuntu: python3-pyqt6.qtmultimedia).
@@ -77,7 +80,65 @@ except ImportError:
 import colorsys
 
 THEME_MODES = {"dark": "Dark", "light": "Light", "system": "System (follow KDE)",
-               "night": "Night (red)"}
+               "night": "Night (red)", "lcars": "Starship console"}
+THEME_MODES.update({"crt_green": "CRT (green)", "crt_amber": "CRT (amber)", "lcd": "LCD",
+                    "neon": "Neon", "punk": "Punk"})           # v1.2.3; Punk v1.2.4
+THEME_MODES.update({"radar": "Radar", "field": "Field radio (olive)", "field_coyote": "Field radio (coyote)",
+                    "nixie": "Nixie", "vintage": "Vintage receiver",
+                    "aviation": "Glass cockpit"})             # v1.2.8; coyote v1.2.10
+FRAME_MODES = ("lcars", "crt_green", "crt_amber", "lcd", "neon", "punk", "radar", "field", "field_coyote", "nixie",
+               "vintage", "aviation")    # modes with a frame round the main window
+NO_ACCENT_MODES = ("night",) + FRAME_MODES                          # modes with their own fixed colours
+
+
+def frame_style(mode):
+    """The frame drawing style of a mode: lcars, crt, lcd or neon (None for no frame)."""
+    if mode not in FRAME_MODES:
+        return None
+    if mode.startswith("crt"):
+        return "crt"
+    return "field" if mode.startswith("field") else mode
+
+
+# LCARS block colours (v1.2.2), our own picks in the style: used as they are, never transformed.
+LCARS = {"orange": "#ff9f3a", "peach": "#ffc898", "tan": "#d8a878", "lilac": "#c79bd9",
+         "periwinkle": "#9ea7ff", "periwinkle_hi": "#bcc2ff", "blue": "#88b8f0", "red": "#e2716b",
+         "gold": "#f2c45a", "dim": "#4a3a2c", "black": "#000000"}
+# v1.2.3: the other framed themes' own colours, also used as they are.
+CRT_PALETTES = {"crt_green": {"hue": 135, "bright": "#5cff8f", "mid": "#2fc862", "dim": "#16602e",
+                              "bg": "#010803", "black": "#000000"},
+                "crt_amber": {"hue": 38, "bright": "#ffbb45", "mid": "#d98d1a", "dim": "#6a430b",
+                              "bg": "#080501", "black": "#000000"}}
+LCD = {"hue": 80, "light": "#d3dcbf", "ink": "#1b2414", "case": "#2b3025", "key": "#3d4636",
+       "key_hi": "#4d5844", "red": "#5e2b24", "gold": "#55581f", "panel": "#b9c4a2"}
+NEON = {"pink": "#ff2bd6", "cyan": "#21eaff", "purple": "#a55bff", "yellow": "#ffe94d", "orange": "#ff8a3d",
+        "red": "#ff4d6a", "bg": "#0d0618", "panel": "#170b2c", "white": "#fdfbff"}
+# v1.2.8
+RADAR = {"bg": "#020a06", "panel": "#06140c", "green": "#39ff9c", "cyan": "#2ee6ff", "dim": "#1d6b47",
+         "grid": "#0f3d29", "dark": "#00160b", "mint": "#d9ffe9", "amber": "#ffc04d", "red": "#ff5a5a"}
+FIELD = {"plate": "#565e38", "plate_dark": "#3a4024", "edge": "#1f2315", "khaki": "#d8cfa0", "khaki_hi": "#efe6c0",
+         "amber": "#ffb21e", "screw": "#8b8f7a", "window": "#120d04", "black": "#0b0c08", "lamp_red": "#e03b2e",
+         "lamp_green": "#3fd16a"}
+# v1.2.10: the same field radio in coyote brown (case, panels and text; the amber readout and lamps stay).
+FIELD_COYOTE = {"plate": "#6b5134", "plate_dark": "#4d3a25", "edge": "#221a10", "khaki": "#eadbb8",
+                "khaki_hi": "#f6ecd2", "amber": "#ffb326", "screw": "#a0968a", "window": "#140e06",
+                "black": "#0d0a06", "lamp_red": "#e2402f", "lamp_green": "#43cf6b"}
+FIELD_PALETTES = {"field": FIELD, "field_coyote": FIELD_COYOTE}
+
+
+def field_palette(mode):
+    return FIELD_PALETTES.get(mode, FIELD)
+
+
+NIXIE = {"bg": "#0b0604", "base": "#1d140d", "glass": "#3b2a20", "orange": "#ff8a2a", "glow": "#ff5a00",
+         "dim": "#5a2a10", "cream": "#ffd9b0", "red": "#ff4040", "dark": "#140600"}
+VINTAGE = {"wood": "#5a3418", "wood_dark": "#3b200d", "wood_light": "#7a4a22", "brass": "#c9a14a",
+           "brass_dark": "#7c5d1f", "cream": "#f3e6c6", "dial": "#efe1b5", "ink": "#2b1a0c", "needle": "#c0261c",
+           "pilot": "#ffb347", "panel": "#e9dcc0"}
+AVIATION = {"black": "#050607", "bezel": "#26292e", "bezel_hi": "#3a3f47", "white": "#f2f5f7", "cyan": "#29e4ff",
+            "magenta": "#ff4fe0", "green": "#43e05a", "amber": "#ffbf2e", "red": "#ff4343"}
+PUNK = {"green": "#2bff88", "cyan": "#22d8ff", "blue": "#3d7bff", "lime": "#b6ff3b", "teal": "#00e0b8",
+        "red": "#ff4d6a", "bg": "#020c0c", "panel": "#061a1a", "white": "#effffa", "dark": "#012010"}
 THEME_ACCENTS = {"blue": ("Blue", 210), "red": ("Red", 0), "green": ("Green", 140),
                  "amber": ("Amber", 38), "purple": ("Purple", 275), "teal": ("Teal", 178)}
 TEXT_SIZES = {"small": ("Small", 0.86), "normal": ("Normal", 1.0),
@@ -89,11 +150,15 @@ FIXED_COLOURS = {"#000000", "#05080d", "#111111", "#0d1d3a", "#f0f0f0", "#f4f4f0
 FILL_COLOURS = {"#344d71", "#536779", "#566476", "#7654a6", "#8a3b3b", "#263849",
                 "#435c77", "#1b8a5a", "#a87d15", "#bd6b23", "#9c3b2e", "#a83232",
                 "#5b4a1e", "#7d6420", "#a5841f", "#2f9e62", "#39424e", "#1c2028"}
+LCARS_KEYS = set()                    # filled in after LCARS (below the Theme helpers)
 ACCENT_FILLS = {"#2167b1", "#344d71", "#245b91", "#2975b8", "#426789"}
 ACCENT_LINES = {"#69b8ef", "#76d5f4", "#83c3e9", "#85dcff", "#69a8d6", "#6d9fc6",
                 "#567c9f", "#dceeff", "#3d8fd6"}
 ON_FILL = {"#ffffff"}
-LIGHT_BG = (0.85, 0.865, 0.88)          # darkest Light panel text sits on (buttons, headers)
+LIGHT_BG = (0.85, 0.865, 0.88)
+LCARS_KEYS.update(LCARS.values())
+for _p in list(CRT_PALETTES.values()) + [LCD, NEON, PUNK, RADAR, FIELD, FIELD_COYOTE, NIXIE, VINTAGE, AVIATION]:
+    LCARS_KEYS.update(v for v in _p.values() if isinstance(v, str))          # darkest Light panel text sits on (buttons, headers)
 HEX_RE = re.compile(r"#[0-9a-fA-F]{6}\b")
 FONT_PX_RE = re.compile(r"(font-size:\s*)(\d+(?:\.\d+)?)px")
 WHITE_RE = re.compile(r"(color:\s*)white\b")
@@ -120,7 +185,7 @@ def contrast(a, b):
 
 
 def colour_role(key):
-    if key in FIXED_COLOURS:
+    if key in FIXED_COLOURS or key in LCARS_KEYS:
         return "fixed"
     if key in ON_FILL:
         return "onfill"
@@ -172,6 +237,22 @@ class Theme:
         rgb = _rgb(key)
         if self.mode == "night":
             return self.night(rgb, role)
+        if self.mode == "lcars":
+            return self.lcars(rgb, role)
+        if self.mode in CRT_PALETTES:
+            if role == "fixed" and key in LCARS_KEYS:           # the frames' own colours
+                return key
+            return self.crt(rgb, role, CRT_PALETTES[self.mode]["hue"])
+        if self.mode == "lcd":
+            return self.lcd(rgb, role)
+        if self.mode == "neon":
+            return self.neon(rgb, role)
+        if self.mode == "punk":
+            return self.punk(rgb, role)
+        if self.mode in ("radar", "field", "nixie", "vintage", "aviation"):
+            return getattr(self, "look_" + self.mode)(rgb, role)
+        if self.mode == "field_coyote":
+            return self.look_field_coyote(rgb, role)
         h, l, s = colorsys.rgb_to_hls(*rgb)
         hue = h * 360
         if self.accent != "blue" and (role in ("afill", "aline")
@@ -212,11 +293,371 @@ class Theme:
             l, s = 0.25 + 0.25 * y ** 0.5, 1.0
         return _hex(*colorsys.hls_to_rgb(0, l, s))
 
+    @staticmethod
+    def lcars(rgb, role):
+        """LCARS (v1.2.2): black panels, warm peach text, orange accent blocks, pastel buttons with black
+        text, and status colours brightened but keeping their hue (green good, amber, red, cyan)."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+        if role == "surface":
+            hue, l, s = 28, max(0.0, l * 0.55 - 0.02), s * 0.3
+        elif role == "text":
+            hue, l, s = 32, 0.42 + 0.45 * l, 1.0 if l > 0.8 else 0.4 + 0.6 * l
+        elif role == "onfill":
+            return "#000000"
+        elif role == "afill":
+            hue, l, s = 31, 0.5 + 0.45 * l, 1.0
+        elif role == "aline":
+            if hue < 200:                         # cyan keeps meaning "control channel / information"
+                l, s = max(l, 0.7), min(s, 0.85)
+            else:
+                hue, l, s = 278, 0.62 + 0.2 * l, 0.55
+        elif role == "fill":
+            if s < 0.25 or l < 0.16:
+                hue, l, s = 30, 0.62, 0.35          # greys and very dark fills become tan blocks
+            else:
+                l, s = 0.68, 0.6
+        elif role == "status":
+            l, s = max(l, 0.66), min(1.0, max(s, 0.55))
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    @staticmethod
+    def crt(rgb, role, phosphor):
+        """CRT (v1.2.3): a black screen and one phosphor colour (green or amber). Selected tabs and pressed
+        buttons are inverse video. v1.2.10: strictly monochrome: status colours, coloured buttons, lines, the
+        Scanner Screen mirror and the other fixed colours become shades of the phosphor too."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+
+        def shade(target, sat=0.9):              # the phosphor colour with this luminance
+            lo, hi = 0.0, 1.0
+            for _ in range(24):
+                mid = (lo + hi) / 2
+                if _lum(colorsys.hls_to_rgb(phosphor / 360, mid, sat)) < target:
+                    lo = mid
+                else:
+                    hi = mid
+            return _hex(*colorsys.hls_to_rgb(phosphor / 360, (lo + hi) / 2, sat))
+
+        if role == "surface":
+            hue, l, s = phosphor, max(0.0, l * 0.35 - 0.01), 0.5
+        elif role in ("text", "onfill"):
+            # As bright as the original (dim text stays dimmer than normal text), in the phosphor colour.
+            return shade(0.12 + 0.7 * (_lum(rgb) if role == "text" else 1.0))
+        elif role == "afill":
+            hue, l, s = phosphor, 0.55, 1.0
+        elif role == "aline":
+            hue, l, s = phosphor, (0.6 if hue < 200 else 0.45), 0.9
+        elif role == "fill":
+            hue, l, s = phosphor, (0.12 if s < 0.25 else 0.17), 0.6     # coloured buttons a touch brighter
+        elif role == "status":
+            return shade(max(0.45, _lum(rgb)), 1.0)                      # bright phosphor, readable on the panels
+        elif role == "fixed":
+            return shade(_lum(rgb))                    # same brightness, so contrasts stay as they were
+        else:
+            hue = phosphor
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    @staticmethod
+    def lcd(rgb, role):
+        """LCD (v1.2.3): a grey-green unlit LCD with dark segment text; buttons and tabs are dark keys with
+        light text; status colours are dark shades of their own hue, readable on the LCD."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+        if role == "surface":
+            hue, l, s = LCD["hue"], max(0.55, min(0.78, 0.74 - (l - 0.09) * 0.45)), 0.2
+        elif role == "text":
+            hue, l, s = 95, 0.06 + (1 - l) * 0.34, 0.3
+        elif role == "onfill":
+            return LCD["light"]
+        elif role == "aline" and hue < 200:      # cyan: a dark teal, still "control channel / information"
+            s = 0.7
+            l = 0.3
+            while l > 0.05 and contrast(colorsys.hls_to_rgb(hue / 360, l, s), _rgb(LCD["panel"])) < 4.6:
+                l -= 0.01
+        elif role in ("afill", "aline"):
+            hue, l, s = 95, 0.2 if role == "afill" else 0.3, 0.28
+        elif role == "fill":
+            l, s = 0.26, (0.45 if s >= 0.25 else 0.1)
+            while l > 0.05 and contrast(_rgb(LCD["light"]), colorsys.hls_to_rgb(hue / 360, l, s)) < 4.6:
+                l -= 0.01
+        elif role == "status":
+            s = max(s, 0.7)
+            l = min(l, 0.4)
+            while l > 0.05 and contrast(colorsys.hls_to_rgb(hue / 360, l, s), _rgb(LCD["panel"])) < 4.6:
+                l -= 0.01
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    @staticmethod
+    def neon(rgb, role):
+        """Neon (v1.2.3): deep purple panels, near-white text, hot pink and cyan neon accents, saturated
+        buttons that keep their own hue under white text."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+        white = _rgb(NEON["white"])
+        if role == "surface":
+            hue, l, s = 262, 0.035 + l * 0.5, 0.5
+        elif role == "text":
+            hue, l, s = 275, 0.55 + 0.42 * l, 0.6
+        elif role == "onfill":
+            return NEON["white"]
+        elif role in ("afill", "fill"):
+            if role == "afill":
+                hue = 322
+            s = 0.9 if (role == "afill" or s >= 0.25) else 0.35
+            if role == "fill" and s < 0.5:
+                hue = 262
+            l = 0.42
+            while l > 0.05 and contrast(white, colorsys.hls_to_rgb(hue / 360, l, s)) < 4.6:
+                l -= 0.01
+        elif role == "aline":
+            if hue < 200:
+                hue, l, s = 186, 0.57, 1.0
+            else:
+                hue, l, s = 315, 0.63, 1.0
+        elif role == "status":
+            l, s = max(l, 0.62), 1.0
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    @staticmethod
+    def punk(rgb, role):
+        """Punk (v1.2.4): a blue-green sci-fi HUD: near-black teal panels, pale green text, bright green selected
+        tabs with dark text, saturated buttons that keep their own hue under white text."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+        white = _rgb(PUNK["white"])
+        if role == "surface":
+            hue, l, s = 178, 0.025 + l * 0.42, 0.6
+        elif role == "text":
+            hue, l, s = 150, 0.52 + 0.42 * l, 0.75
+        elif role == "onfill":
+            return PUNK["white"]
+        elif role == "afill":                       # bright green blocks with dark text, like a HUD's keys
+            return PUNK["green"]
+        elif role == "fill":
+            if s < 0.25:
+                hue, s = 190, 0.6
+            else:
+                s = 0.9
+            l = 0.42
+            while l > 0.05 and contrast(white, colorsys.hls_to_rgb(hue / 360, l, s)) < 4.6:
+                l -= 0.01
+        elif role == "aline":
+            if hue < 200:
+                hue, l, s = 190, 0.55, 1.0
+            else:
+                hue, l, s = 145, 0.55, 1.0
+        elif role == "status":
+            l, s = max(l, 0.62), 1.0
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    # ---- v1.2.8: Radar, Field radio, Nixie, Vintage receiver, Glass cockpit ----------------------------------
+    @staticmethod
+    def _darken_for(hue, l, s, against, minimum=4.6, step=-0.01):
+        """Lower (or, with a positive step, raise) the lightness until the colour reaches `minimum` contrast
+        with `against`."""
+        while 0.03 < l < 0.97 and contrast(colorsys.hls_to_rgb(hue / 360, l, s), _rgb(against)) < minimum:
+            l += step
+        return l
+
+    @classmethod
+    def _dark_theme(cls, rgb, role, surface, text, onfill, afill, fill_hue, line, lines_cyan=True):
+        """Shared rules of the dark retro themes. surface=(hue, sat, base, factor), text=(hue, sat, base, factor)."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+        if role == "surface":
+            hue, s, l = surface[0], surface[1], surface[2] + l * surface[3]
+        elif role == "text":
+            hue, s, l = text[0], text[1], text[2] + l * text[3]
+        elif role == "onfill":
+            return onfill
+        elif role == "afill":
+            return afill
+        elif role == "fill":
+            if s < 0.25:
+                hue, s = fill_hue, 0.3
+            else:
+                s = 0.55
+            l = cls._darken_for(hue, 0.3, s, onfill)
+        elif role == "aline":
+            if hue < 200 and lines_cyan:            # cyan keeps meaning "control channel / information"
+                l, s = max(l, 0.6), min(1.0, max(s, 0.6))
+            else:
+                hue, s, l = line
+        elif role == "status":
+            l, s = max(l, 0.62), min(1.0, max(s, 0.6))
+            panel = _hex(*colorsys.hls_to_rgb(surface[0] / 360, surface[2] + 0.25 * surface[3], surface[1]))
+            l = cls._darken_for(hue, l, s, panel, step=0.01)     # brighter until readable on the panels
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    @classmethod
+    def look_radar(cls, rgb, role):
+        """Radar: a dark olive-green scope, pale green text, bright green selected tabs."""
+        return cls._dark_theme(rgb, role, (140, 0.5, 0.02, 0.38), (152, 0.8, 0.45, 0.45), RADAR["mint"],
+                               RADAR["green"], 150, (150, 0.7, 0.45))
+
+    @classmethod
+    def look_field(cls, rgb, role):
+        """Field radio: olive drab panels, khaki text, amber selected tabs and readouts."""
+        return cls._dark_theme(rgb, role, (72, 0.22, 0.10, 0.55), (50, 0.35, 0.5, 0.4), FIELD["khaki_hi"],
+                               FIELD["amber"], 72, (50, 0.4, 0.62))
+
+    @classmethod
+    def look_field_coyote(cls, rgb, role):
+        """Field radio in coyote brown: dark brown panels, sand text, amber selected tabs and readouts."""
+        return cls._dark_theme(rgb, role, (32, 0.28, 0.09, 0.55), (40, 0.42, 0.52, 0.4), FIELD_COYOTE["khaki_hi"],
+                               FIELD_COYOTE["amber"], 32, (40, 0.45, 0.64))
+
+    @classmethod
+    def look_nixie(cls, rgb, role):
+        """Nixie: warm black panels and glowing orange text, like nixie tubes."""
+        return cls._dark_theme(rgb, role, (20, 0.45, 0.02, 0.35), (26, 1.0, 0.42, 0.33), NIXIE["cream"],
+                               NIXIE["orange"], 20, (22, 0.9, 0.5))
+
+    @classmethod
+    def look_aviation(cls, rgb, role):
+        """Glass cockpit: black displays, white text, cyan for selected, magenta lines."""
+        return cls._dark_theme(rgb, role, (215, 0.15, 0.0, 0.45), (210, 0.15, 0.55, 0.43), AVIATION["white"],
+                               AVIATION["cyan"], 215, (310, 1.0, 0.63))
+
+    @classmethod
+    def look_vintage(cls, rgb, role):
+        """Vintage receiver: cream panels, dark brown text, brass selected tabs, dark buttons with cream text."""
+        h, l, s = colorsys.rgb_to_hls(*rgb)
+        hue = h * 360
+        cream = VINTAGE["cream"]
+        if role == "surface":
+            hue, s, l = 40, 0.45, max(0.78, min(0.93, 0.92 - (l - 0.09) * 0.45))
+        elif role == "text":
+            hue, s, l = 25, 0.5, 0.06 + (1 - l) * 0.34
+        elif role == "onfill":
+            return cream
+        elif role == "afill":
+            hue, s = 40, 0.6
+            l = cls._darken_for(hue, 0.4, s, cream)
+        elif role == "fill":
+            if s < 0.25:
+                hue, s = 30, 0.25
+            else:
+                s = 0.45
+            l = cls._darken_for(hue, 0.32, s, cream)
+        elif role == "aline":
+            if hue < 200:
+                s = 0.7
+                l = cls._darken_for(hue, 0.3, s, VINTAGE["panel"])
+            else:
+                hue, s, l = 28, 0.45, 0.32
+        elif role == "status":
+            s = max(s, 0.7)
+            l = cls._darken_for(hue, min(l, 0.38), s, VINTAGE["panel"])
+        return _hex(*colorsys.hls_to_rgb(hue / 360, l, s))
+
+    LCARS_ON_FILL = ("fill", "afill", "status")
+
+    def block_rules(self):
+        """How the framed themes treat one CSS rule (v1.2.3; LCARS as in 1.2.2)."""
+        mode = self.mode
+        if mode == "lcars":
+            return {"on_fill": self.LCARS_ON_FILL, "on_fill_keys": LCARS_KEYS - {LCARS["black"], LCARS["dim"]},
+                    "on_fill_text": "#000000", "panel_white": "#e9eef5", "radius": 11, "border": None,
+                    "plain": (LCARS["periwinkle"], LCARS["periwinkle_hi"], LCARS["orange"])}
+        if mode in CRT_PALETTES:
+            c = CRT_PALETTES[mode]
+            return {"on_fill": ("afill", "status"), "on_fill_keys": {c["bright"], c["mid"]},
+                    "on_fill_text": "#000000", "panel_white": "#e9eef5", "radius": 0,
+                    "border": c["mid"], "plain": (None, None, c["bright"])}
+        if mode == "lcd":
+            return {"on_fill": ("fill", "afill", "status"), "on_fill_keys": {LCD["ink"], LCD["key"], LCD["key_hi"]},
+                    "on_fill_text": LCD["light"], "panel_white": "#e9eef5", "radius": 3,
+                    "border": LCD["key"], "plain": (None, None, LCD["ink"])}
+        if mode == "neon":
+            return {"on_fill": (), "on_fill_keys": set(), "on_fill_text": None, "panel_white": None,
+                    "radius": 8, "border": NEON["cyan"], "border_fill": NEON["pink"], "plain": (None, None, None)}
+        if mode in ("radar", "field", "field_coyote", "nixie", "aviation"):
+            fp = field_palette(mode)
+            p = {"radar": (RADAR["green"], RADAR["dark"], 4, RADAR["dim"]),
+                 "field": (fp["amber"], fp["black"], 3, fp["edge"]),
+                 "field_coyote": (fp["amber"], fp["black"], 3, fp["edge"]),
+                 "nixie": (NIXIE["orange"], NIXIE["dark"], 10, NIXIE["dim"]),
+                 "aviation": (AVIATION["cyan"], AVIATION["black"], 2, AVIATION["bezel_hi"])}[mode]
+            return {"on_fill": ("afill",), "on_fill_keys": {p[0]}, "on_fill_text": p[1], "panel_white": None,
+                    "radius": p[2], "border": p[3], "border_fill": None, "plain": (None, None, p[0])}
+        if mode == "vintage":
+            return {"on_fill": ("fill", "afill", "status"), "on_fill_keys": {VINTAGE["brass_dark"]},
+                    "on_fill_text": VINTAGE["cream"], "panel_white": "#e9eef5", "radius": 6,
+                    "border": VINTAGE["brass_dark"], "border_fill": None, "plain": (None, None, VINTAGE["brass_dark"])}
+        if mode == "punk":
+            return {"on_fill": ("afill",), "on_fill_keys": {PUNK["green"]}, "on_fill_text": PUNK["dark"],
+                    "panel_white": None, "radius": 2, "border": PUNK["cyan"], "border_fill": PUNK["green"],
+                    "plain": (None, None, PUNK["green"])}
+        return None
+
+    def lcars_block(self, block, selector="", rules=None):
+        """One CSS rule body (or one style attribute) for a framed theme: text on a coloured block gets the
+        theme's block-text colour, white text on a panel gets the panel text colour, and buttons get the
+        theme's corners and border (LCARS: black text on blocks, peach on panels, pill buttons)."""
+        rules = rules or self.block_rules()
+        bg = re.search(r"background(?:-color)?\s*:\s*(#[0-9a-fA-F]{6})\b", block)
+        button = "QPushButton" in selector and "::" not in selector
+        plain = bg and colour_role(bg.group(1).lower()) == "surface"
+        if button and bg and ":disabled" not in selector and plain:
+            normal, hover, pressed = rules["plain"]
+            colour = (pressed if ":pressed" in selector or ":checked" in selector
+                      else hover if ":hover" in selector else normal)
+            if colour:
+                block = block[:bg.start(1)] + colour + block[bg.end(1):]
+                bg = re.search(r"background(?:-color)?\s*:\s*(#[0-9a-fA-F]{6})\b", block)
+        on_fill = bool(bg) and (colour_role(bg.group(1).lower()) in rules["on_fill"]
+                                or bg.group(1).lower() in rules["on_fill_keys"])
+        text_on_fill = rules["on_fill_text"]
+
+        def colour(m):
+            key = m.group(2).lower()
+            if on_fill and text_on_fill and colour_role(key) in ("text", "onfill", "surface"):
+                return m.group(1) + text_on_fill
+            if not on_fill and key == "#ffffff" and rules["panel_white"]:
+                return m.group(1) + rules["panel_white"]
+            return m.group()
+        block = re.sub(r"((?<![-\w])color\s*:\s*)(#[0-9a-fA-F]{6})\b", colour, block)
+        if on_fill and text_on_fill and selector and not re.search(r"(?<![-\w])color\s*:", block):
+            block = block.rstrip().rstrip(";") + f"; color:{text_on_fill};"
+        if button:
+            radius = f"border-radius:{rules['radius']}px"
+            if re.search(r"border-radius\s*:", block):
+                block = re.sub(r"border-radius\s*:\s*[^;}]+", radius, block)
+            else:
+                block = block.rstrip().rstrip(";") + f"; {radius};"
+            border = rules.get("border")
+            if border and ":disabled" not in selector:
+                if bg and not plain and rules.get("border_fill"):
+                    border = rules["border_fill"]
+                line = f"border:1px solid {border}"
+                if re.search(r"(?<![-\w])border\s*:", block):
+                    block = re.sub(r"(?<![-\w])border\s*:\s*[^;}]+", line, block)
+                else:
+                    block = block.rstrip().rstrip(";") + f"; {line};"
+        return block
+
+    def lcars_css(self, text):
+        rules = self.block_rules()
+        if "{" in text:
+            return re.sub(r"([^{}]*)\{([^{}]*)\}",
+                          lambda m: m.group(1) + "{" + self.lcars_block(m.group(2), m.group(1), rules) + "}", text)
+        if "style=" in text:
+            return re.sub(r"(style\s*=\s*)(['\"])(.*?)\2",
+                          lambda m: m.group(1) + m.group(2) + self.lcars_block(m.group(3), "", rules) + m.group(2),
+                          text)
+        if "<" in text:                       # rich text: <font color=…> and friends stay as they are
+            return text
+        return self.lcars_block(text, "", rules)
+
     def css(self, text):
         if not isinstance(text, str):
             return text
         if not self.identity:
             text = WHITE_RE.sub(lambda m: m.group(1) + "#ffffff", text)
+        if self.mode in FRAME_MODES:
+            text = self.lcars_css(text)
         # Always through colour(), so the colours in use are known for a change.
         text = HEX_RE.sub(lambda m: self.colour(m.group()), text)
         if self.scale != 1.0:
@@ -252,8 +693,72 @@ def tc(*args):
     return QColor(*args)
 
 
+# ---- Fonts (v1.2.6): the program's own font and fixed-width font, or the desktop's ----------------------------
+# v1.2.7: the settings an appearance profile keeps (everything on Settings → Appearance).
+APPEARANCE_KEYS = ("theme/mode", "theme/accent", "theme/size", "theme/scanlines", "window/fullscreen",
+                   "window/titlebar", "font/family", "font/mono")
+CHOSEN_FONTS = {"ui": "", "mono": ""}        # "" = the system default (KDE's fonts)
+_system_font = []                          # the desktop's font, as Qt had it at start-up
+MONO_WIDGETS = weakref.WeakSet()           # logs that use the fixed-width font, updated when it changes
+
+
+def font_choices(fixed=False):
+    """(family, label) for the Settings lists: System default, then the installed families (fixed-width only
+    for the fixed-width font)."""
+    out = [("", "System default")]
+    try:
+        for family in QFontDatabase.families():
+            if not isinstance(family, str) or family.startswith("."):
+                continue
+            if fixed and not QFontDatabase.isFixedPitch(family):
+                continue
+            out.append((family, family))
+    except Exception:
+        pass
+    return out
+
+
+def mono_font():
+    """The fixed-width font: the one chosen in Settings → Appearance, else the system's Monospace."""
+    f = QFont(CHOSEN_FONTS["mono"] or "Monospace")
+    f.setStyleHint(QFont.StyleHint.TypeWriter)
+    return f
+
+
+def use_mono_font(widget):
+    widget.setFont(mono_font())
+    try:
+        MONO_WIDGETS.add(widget)
+    except TypeError:
+        pass
+
+
+def apply_fonts(settings, app=None):
+    """Use the fonts chosen in Settings → Appearance (or the desktop's) for the whole program."""
+    def value(key):
+        v = settings.value(key, "")
+        return v if isinstance(v, str) else ""
+    CHOSEN_FONTS["ui"], CHOSEN_FONTS["mono"] = value("font/family"), value("font/mono")
+    app = app or QApplication.instance()
+    if app is None:
+        return
+    if not _system_font:
+        _system_font.append(QFont(app.font()))
+    base = QFont(_system_font[0])
+    if CHOSEN_FONTS["ui"]:
+        base.setFamily(CHOSEN_FONTS["ui"])
+    app.setFont(base)
+    for w in list(MONO_WIDGETS):
+        try:
+            w.setFont(mono_font())
+        except RuntimeError:                    # already deleted
+            pass
+
+
 def tf(family, size=None, *rest):
     """QFont for painted text, scaled to the text size setting."""
+    if family == "Sans" and CHOSEN_FONTS["ui"]:           # v1.2.6: the chosen font for drawn text too
+        family = CHOSEN_FONTS["ui"]
     if isinstance(size, (int, float)):
         return QFont(family, max(6, round(size * THEME.scale)), *rest)
     if size is None:
@@ -2037,17 +2542,27 @@ class WaterfallGraph(QWidget):
         self.rows = bytearray(GRAPH_BINS * 4 * self.HISTORY)
         self.row_count = 0
         self.message = "Waterfall not active"
-        self.lut_night = None
+        self.lut_night = None                 # the mode the colour scale was built for
         self.build_lut()
 
     def build_lut(self):
         """Colour scale: black → blue → cyan → yellow → red → white; in Night mode
-        black → red, so the waterfall doesn't spoil night vision (v1.1.40)."""
-        night = THEME.mode == "night"
-        if night == self.lut_night:
+        black → red, so the waterfall doesn't spoil night vision (v1.1.40); in the CRT themes black → the
+        phosphor colour (v1.2.10, monochrome)."""
+        key = THEME.mode if THEME.mode == "night" or THEME.mode in CRT_PALETTES else "colour"
+        if key == self.lut_night:
             return
-        self.lut_night = night
-        if night:
+        self.lut_night = key
+        night = key == "night"
+
+        def rgb255(hexkey):
+            return tuple(round(v * 255) for v in _rgb(hexkey))
+        if key in CRT_PALETTES:
+            c = CRT_PALETTES[key]
+            top = tuple(min(255, v + (255 - v) // 2) for v in rgb255(c["bright"]))
+            stops = [(0, (0, 0, 0)), (90, rgb255(c["dim"])), (170, rgb255(c["mid"])), (230, rgb255(c["bright"])),
+                     (255, top)]
+        elif night:
             stops = [(0, (0, 0, 0)), (90, (60, 0, 0)), (180, (170, 0, 0)), (255, (255, 30, 20))]
         else:
             stops = [(0, (0, 0, 0)), (60, (10, 30, 140)), (120, (0, 170, 220)),
@@ -5022,6 +5537,7 @@ class AudioCapture(QObject):
         self.stream_carry = b""
         self.stream_timer = QTimer(self)
         self.stream_timer.timeout.connect(self.check_stream)
+        self.taps = []                 # v1.2.1: tap(capture, data) for every piece read (phone remote)
 
     @property
     def running(self):
@@ -5178,6 +5694,11 @@ class AudioCapture(QObject):
                 return
         self.total += len(data)
         self.ring += data
+        for tap in self.taps:
+            try:
+                tap(self, data)
+            except Exception as exc:      # the phone must never stop recording
+                print(f"Audio tap: {exc}", file=sys.stderr)
         keep = self.align(self.bytes_per_sec * 6)
         if len(self.ring) > keep:
             drop = self.align(len(self.ring) - keep)
@@ -6393,8 +6914,7 @@ class ScannerScreen(QWidget):
             row_h = unit_h * (2 if large else 1)
             # Fit the line's character count to the width, and the font to the row.
             char_w = area.width() / cols
-            font = QFont("Monospace")
-            font.setStyleHint(QFont.StyleHint.TypeWriter)
+            font = mono_font()
             font.setPixelSize(max(6, int(min(row_h * 0.78, char_w / 0.62))))
             if large:
                 font.setBold(True)
@@ -6577,10 +7097,13 @@ class ScreenMirror(QWidget):
 
     def update_polling(self, *_):
         thread = self.monitor.thread
-        wanted = bool(self.monitor.connected and self.isVisible() and not self.pause.isChecked())
+        own = bool(self.isVisible() and not self.pause.isChecked())
+        remote = getattr(self.monitor, "remote", None)
+        phone = bool(remote is not None and remote.screen_wanted)      # v1.2.1: a phone shows the screen
+        wanted = bool(self.monitor.connected and (own or phone))
         if thread is not None and thread.isRunning():
             thread.screen_cmd = self.command
-            thread.screen_ms = self.rate.currentData()
+            thread.screen_ms = self.rate.currentData() if own else 500
             thread.screen_enabled = wanted
         if self.pause.isChecked() and self.view.screen:
             set_text(self.info_label, "Paused")
@@ -8613,16 +9136,14 @@ class CommandConsole(QWidget):
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.document().setMaximumBlockCount(5000)
-        font = QFont("Monospace")
-        font.setStyleHint(QFont.StyleHint.TypeWriter)
-        self.log.setFont(font)
+        use_mono_font(self.log)
         set_css(self.log, "QTextEdit { background:#0e1218; }")
         layout.addWidget(self.log, 1)
 
         row = QHBoxLayout()
         row.addWidget(make_label("Command:"))
         self.input = QLineEdit()
-        self.input.setFont(font)
+        use_mono_font(self.input)
         self.input.setPlaceholderText("e.g. MDL or GLT,FL — Enter sends, ↑ / ↓ recall history")
         self.input.returnPressed.connect(self.send_input)
         self.input.installEventFilter(self)
@@ -9217,7 +9738,8 @@ KEYPAD_ACTIONS = (
      ("win:screen", "Windows", "Open scanner screen"),
      ("win:analyze", "Windows", "Open Analyze"),
      ("win:raise", "Windows", "Bring the Monitor to the front"),
-     ("win:connect", "Windows", "Connect / disconnect the scanner")]
+     ("win:connect", "Windows", "Connect / disconnect the scanner"),
+     ("win:transcript", "Windows", "Show / hide the Live Transcript")]
 )
 KEYPAD_ACTION_LABELS = {aid: label for aid, _group, label in KEYPAD_ACTIONS}
 
@@ -9436,6 +9958,8 @@ class MacroKeypad(QObject):
                 m.activateWindow()
             elif arg == "connect":
                 m.toggle()
+            elif arg == "transcript":                 # v1.2.12
+                m.show_live_transcript()
 
     def audio_action(self, arg):
         m = self.monitor
@@ -9860,12 +10384,21 @@ def clean_words(words):
         except (TypeError, ValueError, IndexError):
             continue
         if text.strip():
-            out.append([round(a, 2), round(max(a, b), 2), text])
+            word = [round(a, 2), round(max(a, b), 2), text]
+            if len(w) > 3:                      # v1.2.14: how sure the engine was of it (0..1)
+                try:
+                    word.append(round(float(w[3]), 3))
+                except (TypeError, ValueError):
+                    pass
+            out.append(word)
     return out
 
 
-def save_transcript_words(day, file, words):
-    _append_jsonl(transcript_words_path(day), {"file": file, "words": clean_words(words)}, TRANSCRIPT_LOCK)
+def save_transcript_words(day, file, words, learned=None):
+    obj = {"file": file, "words": clean_words(words)}
+    if learned:                                  # v1.2.16: the learned fixes made on it
+        obj["learned"] = [list(f) for f in learned]
+    _append_jsonl(transcript_words_path(day), obj, TRANSCRIPT_LOCK)
 
 
 def save_recording_marks(start, file, lead, marks):
@@ -9928,7 +10461,9 @@ class _SpeakerDay:
     """One day's word times, keyup marks, recordings index and unit log, read once while unchanged."""
 
     def __init__(self, day):
-        self.words = {f: o.get("words") or [] for f, o in _read_jsonl(transcript_words_path(day)).items()}
+        objs = _read_jsonl(transcript_words_path(day))
+        self.words = {f: o.get("words") or [] for f, o in objs.items()}
+        self.learned = {f: o["learned"] for f, o in objs.items() if o.get("learned")}       # v1.2.16
         self.marks = _read_jsonl(recording_marks_path(day))
         when = datetime.strptime(day, "%Y-%m-%d")
         self.audio = {a[-1]: a for a in read_audio_index(audio_index_path(when))}
@@ -10052,14 +10587,19 @@ class TranscriptEditDialog(QDialog):
         return self.editor.toPlainText().strip()
 
 
-def build_transcribe_prompt(audio_row, vocabulary, unit_names, limit=700):
-    """Words Whisper should expect: the channel's own names, the user's
-    vocabulary list, then unit names. Whisper reads roughly the last 224
+def build_transcribe_prompt(audio_row, vocabulary, unit_names, limit=700, learned=()):
+    """Words Whisper should expect: the channel's own names, what was learned for it (1.2.16, up to
+    LEARN_PROMPT_CHARS), the user's vocabulary list, then unit names. Whisper reads roughly the last 224
     tokens, so the most useful words go first and the list is capped."""
     words = []
     for value in (audio_row[5], audio_row[4], audio_row[3]):   # channel, dept, system
         if value and value != "—" and value not in words:
             words.append(value)
+    room = LEARN_PROMPT_CHARS
+    for value in learned or ():
+        if value and value not in words and len(value) + 2 <= room:
+            words.append(value)
+            room -= len(value) + 2
     for chunk in re.split(r"[\n,;]+", vocabulary or ""):
         chunk = chunk.strip()
         if chunk and chunk not in words:
@@ -10074,6 +10614,545 @@ def build_transcribe_prompt(audio_row, vocabulary, unit_names, limit=700):
             break
         prompt = nxt
     return (prompt + ".") if prompt else ""
+
+
+# ---- Learning from corrections (v1.2.16) -------------------------------------------------------------------
+#
+# Whisper itself doesn't change, but the Monitor learns from what you correct:
+#  - a word fix you have saved a few times (Transcription → SAVE CORRECTION, a suggestion you used, or
+#    Incidents → Edit Transcript) is made by itself on new calls, and the fixed words are marked;
+#  - the words you corrected to, and the names each talkgroup uses (words Whisper was sure of), go into the
+#    prompt Whisper is given for that talkgroup, so it hears them right the first time;
+#  - each corrected call's recording and text can be kept as a training set (~/SDS100Monitor/training/).
+# Everything is in ~/SDS100Monitor/learning/learned.json; Settings → Transcription → Learning lists it.
+
+LEARN_DIR = DATA_DIR / "learning"
+TRAINING_DIR = DATA_DIR / "training"
+LEARN_DEFAULTS = {"on": True, "auto_after": 2, "prompt": True, "groups": True, "training": True}
+LEARN_GROUP_WORDS = 300          # names kept per talkgroup
+LEARN_GROUP_LEAST = 3            # times a name is heard before it goes into the prompt
+LEARN_PROMPT_CHARS = 300         # room for learned words in Whisper's prompt
+LEARN_SURE = 0.85                # how sure Whisper must be of a name to learn it
+LEARN_COMMON = frozenset("""a an the and or but nor so to too of on in at for from with by as is are was were be
+been am it its this that these those there here i i'm you we he she they me us him her them my your our his their
+ok okay copy yes no yeah go going get got do did don't not on off up down out over all any one just now then
+what who where when how why can could will would should have has had let let's""".split())
+_EDGE = ".,!?;:\"'()[]"
+
+
+def _bare(token):
+    return token.strip(_EDGE).lower()
+
+
+def learn_group(system, department, channel):
+    """The key a talkgroup's learned names are kept under."""
+    parts = [str(v or "").strip() for v in (system, department, channel)]
+    return "|".join("" if p == "—" else p for p in parts)
+
+
+def learn_group_name(key):
+    system, _sep, rest = key.partition("|")
+    department, _sep, channel = rest.partition("|")
+    return " • ".join(v for v in (channel, department, system) if v) or "(no channel)"
+
+
+def _phrase_pattern(phrase):
+    words = phrase.split()
+    return re.compile(r"(?<![\w-])" + r"[\s,]+".join(re.escape(w) for w in words) + r"(?![\w-])", re.IGNORECASE)
+
+
+def correction_pairs(before, after, longest=4):
+    """[(heard, meant)] word fixes between a transcript and your corrected wording. Only words replaced by other
+    words count (not words added or removed, nor a change of capitals or punctuation), at most `longest` words a
+    side, never a fix of only common words ("to" → "two"), and nothing when the text was written anew."""
+    import difflib
+    a, b = str(before or "").split(), str(after or "").split()
+    if not a or not b:
+        return []
+    sm = difflib.SequenceMatcher(None, [_bare(t) for t in a], [_bare(t) for t in b], autojunk=False)
+    if len(a) > 6 and sm.ratio() < 0.5:           # most of a longer call written anew
+        return []
+    out = []
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op != "replace" or i2 - i1 > longest or j2 - j1 > longest:
+            continue
+        heard = " ".join(w for w in (_bare(t) for t in a[i1:i2]) if w)
+        meant = " ".join(w for w in (t.strip(_EDGE) for t in b[j1:j2]) if w)
+        if not heard or not meant or heard == meant.lower():
+            continue
+        if all(w in LEARN_COMMON for w in heard.split()):
+            continue
+        if _phrase_pattern(heard).search(meant):        # "medic" → "Medic 7" would grow on every call
+            continue
+        out.append((heard, meant))
+    return out
+
+
+def confident_names(words, sure=LEARN_SURE):
+    """Names Whisper was sure of in one call: capitalised words not starting a sentence (with a number after
+    them, as in "Medic 7"), up to three words. Words without a confidence (before 1.2.14) are skipped."""
+    out, run, sentence_start = [], [], True
+
+    def close():
+        if run and not all(_bare(w) in LEARN_COMMON for w in run):
+            phrase = " ".join(run)
+            if phrase not in out:
+                out.append(phrase)
+        run.clear()
+
+    for w in words or []:
+        token = str(w[2] if len(w) > 2 else "").strip()
+        core = token.strip(_EDGE)
+        try:
+            ok = len(w) > 3 and float(w[3]) >= sure
+        except (TypeError, ValueError):
+            ok = False
+        starts = sentence_start
+        sentence_start = token.endswith((".", "?", "!"))
+        name = ok and not starts and len(core) >= 2 and core[:1].isupper() and core.lower() not in LEARN_COMMON
+        number = ok and bool(run) and core.isdigit()
+        if (name or number) and len(run) < 3:
+            run.append(core)
+            if token != core and token[-1:] in _EDGE:      # "Main," ends the name
+                close()
+        else:
+            close()
+            if name:
+                run.append(core)
+    close()
+    return out
+
+
+def _flag(value, default):
+    if isinstance(value, bool):
+        return value
+    if value is None or value == "":
+        return default
+    return str(value).lower() == "true"
+
+
+class Learning:
+    """What the Monitor has learned from your corrections: word fixes, and the names each talkgroup uses."""
+
+    def __init__(self, settings=None, folder=None):
+        self.settings = settings
+        self._folder = folder
+        self._data = None
+        self.lock = threading.RLock()
+
+    @property
+    def folder(self):
+        return Path(self._folder) if self._folder else LEARN_DIR
+
+    @property
+    def path(self):
+        return self.folder / "learned.json"
+
+    def option(self, key):
+        d = LEARN_DEFAULTS[key]
+        raw = self.settings.value(f"learning/{key}", None) if self.settings is not None else None
+        if isinstance(d, bool):
+            return _flag(raw, d)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return d
+
+    # -- storage ------------------------------------------------------------------------------------------------
+    def data(self):
+        with self.lock:
+            if self._data is None:
+                try:
+                    data = json.loads(self.path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+                data.setdefault("rules", {})
+                data.setdefault("groups", {})
+                self._data = data
+            return self._data
+
+    def save(self):
+        with self.lock:
+            data = self.data()
+            try:
+                self.folder.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self.path)
+            except OSError as exc:
+                print(f"Learning: couldn't save {self.path}: {exc}", file=sys.stderr)
+
+    def reload(self):
+        with self.lock:
+            self._data = None
+
+    # -- word fixes ---------------------------------------------------------------------------------------------
+    def rules(self):
+        return sorted(self.data()["rules"].values(), key=lambda r: (-r.get("count", 0), r.get("heard", "")))
+
+    def status(self, rule):
+        """("auto" | "waiting" | "off", text)."""
+        need = self.option("auto_after")
+        if rule.get("off"):
+            return "off", "Off" + (" (you undid it)" if rule.get("undone") else "")
+        if need <= 0:
+            return "waiting", "Learned (fixing by itself is off)"
+        if rule.get("count", 0) >= need:
+            return "auto", "Fixes it by itself"
+        left = need - rule.get("count", 0)
+        return "waiting", f"After {left} more correction{'s' if left != 1 else ''}"
+
+    def active(self):
+        need = self.option("auto_after")
+        if need <= 0 or not self.option("on"):
+            return []
+        return [r for r in self.data()["rules"].values() if not r.get("off") and r.get("count", 0) >= need]
+
+    def learn(self, before, after, group=""):
+        """Learn the word fixes between `before` and your corrected `after`. A learned fix you change back is
+        turned off. Returns [(heard, meant)] learned."""
+        if not self.option("on"):
+            return []
+        pairs = correction_pairs(before, after)
+        if not pairs:
+            return []
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        learned = []
+        with self.lock:
+            rules = self.data()["rules"]
+            for heard, meant in pairs:
+                undo = next((r for r in rules.values() if r.get("meant", "").lower() == heard
+                             and r.get("heard") == _bare(meant) and not r.get("off")), None)
+                if undo is not None:                    # you put back what was heard: stop making this fix
+                    undo["off"] = True
+                    undo["undone"] = undo.get("undone", 0) + 1
+                    undo["last"] = now
+                    continue
+                rule = rules.get(heard)
+                if rule is None:
+                    rule = rules[heard] = {"heard": heard, "meant": meant, "count": 0, "used": 0, "groups": [],
+                                           "first": now, "last": now, "off": False}
+                elif rule.get("meant", "").lower() != meant.lower():     # now corrected to something else
+                    rule.update(meant=meant, count=0, off=False)
+                else:
+                    rule["meant"] = meant
+                rule["count"] = rule.get("count", 0) + 1
+                rule["last"] = now
+                if group and group not in rule["groups"]:
+                    rule["groups"].append(group)
+                if group:
+                    self._count(group, [meant], 3)
+                learned.append((heard, meant))
+        self.save()
+        return learned
+
+    def add_rule(self, heard, meant):
+        heard = " ".join(_bare(t) for t in str(heard).split() if _bare(t))
+        meant = " ".join(str(meant).split())
+        if not heard or not meant or heard == meant.lower():
+            raise ValueError("Type the words as they are heard wrong, and what they should be.")
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        with self.lock:
+            self.data()["rules"][heard] = {"heard": heard, "meant": meant,
+                                           "count": max(1, self.option("auto_after")), "used": 0, "groups": [],
+                                           "first": now, "last": now, "off": False, "added": True}
+        self.save()
+
+    def set_off(self, heard, off):
+        with self.lock:
+            rule = self.data()["rules"].get(heard)
+            if rule is not None:
+                rule["off"] = bool(off)
+                if not off:
+                    rule["count"] = max(rule.get("count", 0), self.option("auto_after"))
+        self.save()
+
+    def forget(self, heard):
+        with self.lock:
+            self.data()["rules"].pop(heard, None)
+        self.save()
+
+    def apply(self, text, group=""):
+        """(text with the learned fixes made, [[heard, meant]]). Longer fixes first."""
+        fixes = []
+        if not text:
+            return text, fixes
+        with self.lock:
+            for rule in sorted(self.active(), key=lambda r: -len(r["heard"])):
+                text, n = _phrase_pattern(rule["heard"]).subn(lambda _m, s=rule["meant"]: s, text)
+                if n:
+                    fixes.append([rule["heard"], rule["meant"]])
+                    rule["used"] = rule.get("used", 0) + n
+                    if group and group not in rule.setdefault("groups", []):
+                        rule["groups"].append(group)
+            if fixes:
+                self.save()
+        return text, fixes
+
+    # -- names each talkgroup uses ------------------------------------------------------------------------------
+    def _count(self, group, phrases, weight=1):
+        groups = self.data()["groups"]
+        words = groups.setdefault(group, {}).setdefault("words", {})
+        for p in phrases:
+            words[p] = words.get(p, 0) + weight
+        if len(words) > LEARN_GROUP_WORDS:
+            keep = sorted(words.items(), key=lambda kv: -kv[1])[:LEARN_GROUP_WORDS]
+            groups[group]["words"] = dict(keep)
+
+    def heard_call(self, group, words):
+        """Count the names Whisper was sure of on one call of this talkgroup."""
+        if not group or not self.option("on") or not self.option("groups"):
+            return []
+        names = confident_names(words)
+        if names:
+            with self.lock:
+                self._count(group, names)
+            self.save()
+        return names
+
+    def group_words(self, group, least=LEARN_GROUP_LEAST):
+        words = self.data()["groups"].get(group, {}).get("words", {})
+        return [w for w, n in sorted(words.items(), key=lambda kv: (-kv[1], kv[0])) if n >= least]
+
+    def forget_word(self, group, word):
+        with self.lock:
+            words = self.data()["groups"].get(group, {}).get("words", {})
+            words.pop(word, None)
+            if not words:
+                self.data()["groups"].pop(group, None)
+        self.save()
+
+    def prompt_words(self, group):
+        """Words to give Whisper for this talkgroup: the fixes made on it, its names, then other fixes."""
+        if not self.option("on") or not self.option("prompt"):
+            return []
+        out = []
+        active = self.active()
+        for r in active:
+            if group in r.get("groups", []) and r["meant"] not in out:
+                out.append(r["meant"])
+        if self.option("groups"):
+            out += [w for w in self.group_words(group) if w not in out]
+        out += [r["meant"] for r in active if r["meant"] not in out]
+        return out
+
+
+def learned_fixes(tr):
+    """[[heard, meant]] the learned fixes made on one transcript row (not after you corrected it)."""
+    if not tr or len(tr) < len(TRANSCRIPT_HEADERS) or str(tr[9]).endswith("(corrected)"):
+        return []
+    sd = _speaker_day(tr[0][:10])
+    return (sd.learned.get(tr[7]) or []) if sd is not None else []
+
+
+def learned_spans(text, fixes):
+    """[(start, length)] of the words in `text` a learned fix put there."""
+    out = []
+    for _heard, meant in fixes or []:
+        for m in _phrase_pattern(meant).finditer(text):
+            out.append((m.start(), m.end() - m.start()))
+    return sorted(set(out))
+
+
+# -- the training set ----------------------------------------------------------------------------------------------
+TRAINING_HEADERS = ["file_name", "transcription", "original", "start", "channel", "model"]
+
+
+def training_rows():
+    try:
+        with (TRAINING_DIR / "metadata.csv").open(newline="", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            if next(reader, None) != TRAINING_HEADERS:
+                return {}
+            return {r[0]: r for r in reader if len(r) == len(TRAINING_HEADERS)}
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return {}
+
+
+def save_training(tr, original=""):
+    """Keep a corrected call's recording and text in ~/SDS100Monitor/training/ (audio/ and metadata.csv, the
+    layout Whisper fine-tuning tools read). Returns True when kept."""
+    src = AUDIO_DIR / tr[0][:10] / tr[7]
+    if not src.exists() or not str(tr[8]).strip():
+        return False
+    name = f"audio/{tr[7]}"
+    dest = TRAINING_DIR / name
+    with TRANSCRIPT_LOCK:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.exists():
+            shutil.copy2(src, dest)
+        rows = training_rows()
+        old = rows.get(name)
+        first = old[2] if old else str(original or "")
+        rows[name] = [name, str(tr[8]).strip(), first, tr[0], tr[3], str(tr[9]).removesuffix(" (corrected)")]
+        path = TRAINING_DIR / "metadata.csv"
+        tmp = path.with_name(path.name + ".tmp")
+        with tmp.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(TRAINING_HEADERS)
+            writer.writerows(sorted(rows.values(), key=lambda r: (r[3], r[0])))
+        os.replace(tmp, path)
+    return True
+
+
+def training_stats():
+    """(calls kept, bytes of audio)."""
+    rows = training_rows()
+    size = 0
+    for name in rows:
+        try:
+            size += (TRAINING_DIR / name).stat().st_size
+        except OSError:
+            pass
+    return len(rows), size
+
+
+class LearnedDialog(QDialog):
+    """Settings → Learning → WHAT IT HAS LEARNED: the word fixes and the names of each talkgroup, to check,
+    turn off or delete."""
+
+    def __init__(self, parent, learning=None):
+        super().__init__(parent)
+        self.learning = learning if learning is not None else parent.learning
+        self.setWindowTitle("What the Monitor has learned")
+        self.resize(860, 560)
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+
+        fixes = QWidget()
+        fl = QVBoxLayout(fixes)
+        note = make_label("Word fixes learned from the corrections you saved. Once you have made the same fix "
+                          "often enough (Settings → Learning) it is made by itself on new calls, and the fixed "
+                          "words are underlined in green in the Transcription window. Change a fixed word back "
+                          "and the fix turns itself off.")
+        note.setWordWrap(True)
+        fl.addWidget(note)
+        self.rules_table = QTableWidget(0, 5)
+        self.rules_table.setHorizontalHeaderLabels(["Heard", "Fixed to", "You corrected it", "Fixed by itself",
+                                                    "Status"])
+        self.rules_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.rules_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.rules_table.verticalHeader().setVisible(False)
+        self.rules_table.horizontalHeader().setStretchLastSection(True)
+        self.rules_table.itemSelectionChanged.connect(self.rule_selected)
+        fl.addWidget(self.rules_table, 1)
+        row = QHBoxLayout()
+        self.toggle_btn = QPushButton("TURN OFF")
+        self.toggle_btn.clicked.connect(self.toggle_rule)
+        row.addWidget(self.toggle_btn)
+        self.delete_btn = QPushButton("DELETE")
+        self.delete_btn.clicked.connect(self.delete_rules)
+        row.addWidget(self.delete_btn)
+        row.addStretch(1)
+        row.addWidget(QLabel("Heard"))
+        self.heard_edit = QLineEdit()
+        self.heard_edit.setPlaceholderText("pleasant berg")
+        row.addWidget(self.heard_edit)
+        row.addWidget(QLabel("Fix to"))
+        self.meant_edit = QLineEdit()
+        self.meant_edit.setPlaceholderText("Pleasantburg")
+        row.addWidget(self.meant_edit)
+        add = QPushButton("ADD")
+        add.setToolTip("Add a fix yourself; it is made by itself from the next call")
+        add.clicked.connect(self.add_rule)
+        row.addWidget(add)
+        fl.addLayout(row)
+        tabs.addTab(fixes, "Word fixes")
+
+        names = QWidget()
+        nl = QVBoxLayout(names)
+        note = make_label(f"Names each talkgroup uses: words Whisper was sure of, and the words you corrected to. "
+                          f"A name heard {LEARN_GROUP_LEAST} times or more is given to Whisper on that talkgroup, "
+                          f"so it expects it.")
+        note.setWordWrap(True)
+        nl.addWidget(note)
+        self.words_table = QTableWidget(0, 4)
+        self.words_table.setHorizontalHeaderLabels(["Talkgroup", "Name", "Heard", "Given to Whisper"])
+        self.words_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.words_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.words_table.verticalHeader().setVisible(False)
+        self.words_table.horizontalHeader().setStretchLastSection(True)
+        nl.addWidget(self.words_table, 1)
+        row = QHBoxLayout()
+        forget = QPushButton("DELETE")
+        forget.clicked.connect(self.delete_words)
+        row.addWidget(forget)
+        row.addStretch(1)
+        nl.addLayout(row)
+        tabs.addTab(names, "Names by talkgroup")
+
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        close.accepted.connect(self.accept)
+        layout.addWidget(close)
+        self.fill()
+
+    def fill(self):
+        rules = self.learning.rules()
+        self.rule_keys = [r["heard"] for r in rules]
+        self.rules_table.setRowCount(len(rules))
+        for i, r in enumerate(rules):
+            _kind, status = self.learning.status(r)
+            values = [r["heard"], r["meant"], str(r.get("count", 0)), str(r.get("used", 0)), status]
+            for c, v in enumerate(values):
+                self.rules_table.setItem(i, c, QTableWidgetItem(v))
+        self.rules_table.resizeColumnsToContents()
+        groups = self.learning.data()["groups"]
+        rows = []
+        for key in sorted(groups, key=learn_group_name):
+            given = set(self.learning.group_words(key))
+            for word, n in sorted(groups[key].get("words", {}).items(), key=lambda kv: (-kv[1], kv[0])):
+                rows.append((key, word, n, word in given))
+        self.word_keys = [(k, w) for k, w, _n, _g in rows]
+        self.words_table.setRowCount(len(rows))
+        for i, (key, word, n, given) in enumerate(rows):
+            for c, v in enumerate([learn_group_name(key), word, str(n), "Yes" if given else ""]):
+                self.words_table.setItem(i, c, QTableWidgetItem(v))
+        self.words_table.resizeColumnsToContents()
+        self.rule_selected()
+
+    def selected(self, table):
+        model = table.selectionModel()
+        return sorted({i.row() for i in model.selectedRows()}) if model else []
+
+    def rule_selected(self):
+        rows = self.selected(self.rules_table)
+        self.toggle_btn.setEnabled(len(rows) == 1)
+        self.delete_btn.setEnabled(bool(rows))
+        if len(rows) == 1:
+            rule = self.learning.data()["rules"].get(self.rule_keys[rows[0]], {})
+            self.toggle_btn.setText("TURN ON" if rule.get("off") else "TURN OFF")
+
+    def toggle_rule(self):
+        rows = self.selected(self.rules_table)
+        if len(rows) == 1:
+            heard = self.rule_keys[rows[0]]
+            rule = self.learning.data()["rules"].get(heard, {})
+            self.learning.set_off(heard, not rule.get("off"))
+            self.fill()
+
+    def delete_rules(self):
+        for i in self.selected(self.rules_table):
+            self.learning.forget(self.rule_keys[i])
+        self.fill()
+
+    def add_rule(self):
+        try:
+            self.learning.add_rule(self.heard_edit.text(), self.meant_edit.text())
+        except ValueError as exc:
+            QMessageBox.information(self, "Add a fix", str(exc))
+            return
+        self.heard_edit.clear()
+        self.meant_edit.clear()
+        self.fill()
+
+    def delete_words(self):
+        for i in self.selected(self.words_table):
+            self.learning.forget_word(*self.word_keys[i])
+        self.fill()
 
 
 def process_memory_mb(pid):
@@ -10382,9 +11461,19 @@ class Transcriber(QObject):
                 return
             self.queued_files.discard(audio_row[-1])
             if kind == "result":
-                row = make_transcript_row(audio_row, str(msg.get("text", "")).strip(), self.model())
+                said, fixes = str(msg.get("text", "")).strip(), []
+                learning = getattr(self.monitor, "learning", None)
+                if learning is not None:                                         # v1.2.16
+                    group = learn_group(audio_row[3], audio_row[4], audio_row[5])
+                    try:
+                        learning.heard_call(group, msg.get("words") or [])
+                        said, fixes = learning.apply(said, group)
+                    except Exception as exc:                # learning must never cost a transcript
+                        print(f"Learning: {exc!r}", file=sys.stderr)
+                row = make_transcript_row(audio_row, said, self.model())
                 try:
-                    save_transcript_words(audio_row[0][:10], audio_row[-1], msg.get("words") or [])   # v1.1.105
+                    save_transcript_words(audio_row[0][:10], audio_row[-1], msg.get("words") or [],
+                                          fixes)                                   # v1.1.105, 1.2.16
                     save_transcript(row)
                 except OSError as exc:
                     self.monitor.statusBar().showMessage(f"Transcript not saved: {exc}", 8000)
@@ -10400,7 +11489,14 @@ class Transcriber(QObject):
         names = []
         if str(self.setting("unit_names", "true")).lower() == "true":
             names = [e.get("name", "") for e in self.monitor.unit_names.entries.values()]
-        return build_transcribe_prompt(audio_row, str(self.setting("vocabulary", "")), names)
+        learned = []
+        learning = getattr(self.monitor, "learning", None)
+        if learning is not None:                                                 # v1.2.16
+            try:
+                learned = learning.prompt_words(learn_group(audio_row[3], audio_row[4], audio_row[5]))
+            except Exception as exc:
+                print(f"Learning: {exc!r}", file=sys.stderr)
+        return build_transcribe_prompt(audio_row, str(self.setting("vocabulary", "")), names, learned=learned)
 
     @property
     def normalize(self):
@@ -10532,9 +11628,7 @@ class TranscribeSettingsDialog(QDialog):
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setVisible(False)
-        font = QFont("Monospace")
-        font.setStyleHint(QFont.StyleHint.TypeWriter)
-        self.log.setFont(font)
+        use_mono_font(self.log)
         eg.addWidget(self.log, 1)
         layout.addWidget(engine, 1)
 
@@ -10676,6 +11770,10 @@ class TranscriptionWindow(QWidget):
         settings_btn = QPushButton("SETTINGS…")
         settings_btn.clicked.connect(lambda: self.monitor.open_settings("transcription"))
         top.addWidget(settings_btn)
+        learned_btn = QPushButton("LEARNED…")                                  # v1.2.16
+        learned_btn.setToolTip("The word fixes and names learned from your corrections")
+        learned_btn.clicked.connect(self.monitor.open_learned)
+        top.addWidget(learned_btn)
         alerts_btn = QPushButton("KEYWORD ALERTS…")
         alerts_btn.setToolTip("Alerts → Field: Transcript, e.g. contains \"structure fire\"")
         alerts_btn.clicked.connect(self.monitor.open_alerts_tab)
@@ -10769,6 +11867,13 @@ class TranscriptionWindow(QWidget):
         self.aircraft_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         set_css(self.aircraft_note, "color:#8bd6f2;font-weight:600;")
         dl.addWidget(self.aircraft_note)
+        self.learned_note = make_label("")                       # v1.2.16: fixes learned from your corrections
+        self.learned_note.setWordWrap(True)
+        self.learned_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.learned_note.setToolTip("Fixes learned from your earlier corrections, made by themselves. Change a "
+                                     "word back and SAVE CORRECTION, and that fix stops (LEARNED… lists them).")
+        set_css(self.learned_note, "color:#7fdc9a;")
+        dl.addWidget(self.learned_note)
         buttons = QHBoxLayout()
         self.play_btn = QPushButton("▶ PLAY")
         self.play_btn.clicked.connect(lambda: self.play(self.current()))
@@ -10780,6 +11885,12 @@ class TranscriptionWindow(QWidget):
         self.again_btn = QPushButton("TRANSCRIBE AGAIN")
         self.again_btn.clicked.connect(lambda: self.retranscribe(self.current()))
         buttons.addWidget(self.again_btn)
+        self.ai_btn = QPushButton("SUGGEST CORRECTION")                  # v1.2.14, 1.2.15
+        self.ai_btn.setToolTip("Call signs said in words, words close to your vocabulary, and (with the AI "
+                               "assistant on) what it thinks was misheard; you see them beside the original "
+                               "before anything changes")
+        self.ai_btn.clicked.connect(self.suggest_correction)
+        buttons.addWidget(self.ai_btn)
         buttons.addStretch(1)
         dl.addLayout(buttons)
         split.addWidget(detail)
@@ -10986,14 +12097,16 @@ class TranscriptionWindow(QWidget):
 
     def show_selected(self):
         entry = self.current()
-        for w in (self.play_btn, self.save_btn, self.again_btn):
+        for w in (self.play_btn, self.save_btn, self.again_btn, self.ai_btn):
             w.setEnabled(entry is not None)
         if entry is None:
             set_text(self.detail_title, "Select a call to see its transcript.")
             self.detail.clear()
+            self.mark_unsure(None)
             self.codes_note.setVisible(False)
             self.aircraft_note.setVisible(False)
             self.speakers_note.setVisible(False)
+            self.learned_note.setVisible(False)
             return
         audio, tr = entry
         talkgroup = audio[7] if audio[7] not in ("", "—") else audio[6]
@@ -11002,6 +12115,7 @@ class TranscriptionWindow(QWidget):
             audio[0], audio[3], audio[5], talkgroup, units,
             f"{audio[12]} s", (f"{tr[9]}" if tr else "")) if v and v != "—"))
         self.detail.setPlainText(tr[8] if tr else "")
+        self.mark_unsure(tr)                                              # v1.2.14
         split = parts_text(transcript_parts(tr), self.monitor.unit_title)
         set_text(self.speakers_note, "Who said what:\n" + split if split else "")
         self.speakers_note.setVisible(bool(split))
@@ -11012,6 +12126,10 @@ class TranscriptionWindow(QWidget):
         planes = getattr(self, "heard", {}).get(audio[-1], [])
         set_text(self.aircraft_note, "\n".join(heard_line(p) for p in planes))
         self.aircraft_note.setVisible(bool(planes))
+        fixes = learned_fixes(tr)                                          # v1.2.16
+        set_text(self.learned_note, "Fixed by itself from your earlier corrections: "
+                 + "   •   ".join(f"{h} → {m}" for h, m in fixes))
+        self.learned_note.setVisible(bool(fixes))
 
     # -- actions -------------------------------------------------------------------
     def play(self, entry):
@@ -11023,12 +12141,100 @@ class TranscriptionWindow(QWidget):
         else:
             QMessageBox.information(self, "Recording missing", f"{path} no longer exists.")
 
+    def mark_unsure(self, tr):
+        """v1.2.14: underline the words the speech engine was unsure of (Settings → AI assistant)."""
+        selections, spans = [], []
+        on, below = unsure_settings(self.monitor.settings)
+        if on and tr:
+            spans = unsure_spans(self.detail.toPlainText(), transcript_words(tr), below)
+        for start, length, _sure in spans:
+            sel = QTextEdit.ExtraSelection()
+            fmt = QTextCharFormat()
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.WaveUnderline)
+            fmt.setUnderlineColor(QColor("#e8a33d"))
+            cursor = QTextCursor(self.detail.document())
+            cursor.setPosition(start)
+            cursor.setPosition(start + length, QTextCursor.MoveMode.KeepAnchor)
+            sel.cursor, sel.format = cursor, fmt
+            selections.append(sel)
+        learned = learned_spans(self.detail.toPlainText(), learned_fixes(tr)) if tr else []    # v1.2.16
+        for start, length in learned:
+            sel = QTextEdit.ExtraSelection()
+            fmt = QTextCharFormat()
+            fmt.setUnderlineStyle(QTextCharFormat.UnderlineStyle.SingleUnderline)
+            fmt.setUnderlineColor(QColor("#7fdc9a"))
+            cursor = QTextCursor(self.detail.document())
+            cursor.setPosition(start)
+            cursor.setPosition(start + length, QTextCursor.MoveMode.KeepAnchor)
+            sel.cursor, sel.format = cursor, fmt
+            selections.append(sel)
+        self.detail.setExtraSelections(selections)
+        tips = []
+        if spans:
+            tips.append(f"{len(spans)} word(s) with a wavy underline: the speech engine was less than "
+                        f"{below * 100:.0f}% sure of them")
+        if learned:
+            tips.append("Underlined in green: fixed by itself from your earlier corrections")
+        self.detail.setToolTip("\n".join(tips))
+
+    def suggest_correction(self):
+        """v1.2.15: corrections the Monitor finds itself, and the AI assistant's when it is on, shown beside the
+        original."""
+        entry = self.current()
+        if entry is None:
+            return
+        audio, tr = entry
+        text = self.detail.toPlainText().strip()
+        if not text:
+            QMessageBox.information(self, "Suggest correction", "This call has no transcript yet.")
+            return
+        ai = self.monitor.ai
+        _on, below = unsure_settings(self.monitor.settings)
+        try:
+            unsure = sorted(unsure_word_set(tr, below)) if tr else []
+        except Exception:
+            unsure = []
+        talkgroup = audio[7] if audio[7] not in ("", "—") else ""
+        where = " / ".join(v for v in (audio[5], audio[4], talkgroup) if v and v != "—")
+        opts, file = ai.options(), audio[-1]
+        model = ai_model_label(opts) if ai.enabled() else "the Monitor's own checks"
+        self.ai_btn.setEnabled(False)
+        self.ai_btn.setText("CHECKING…")
+
+        def done(result, error):
+            try:
+                self.ai_btn.setText("SUGGEST CORRECTION")
+                self.ai_btn.setEnabled(self.current() is not None)
+            except RuntimeError:                  # the window was closed
+                return
+            if error:
+                QMessageBox.warning(self, "Suggest correction", f"No suggestion: {error}")
+                return
+            suggested = result["text"]
+            dialog = AiSuggestionDialog(self, text, suggested, model, result["changes"], result.get("note", ""))
+            used = dialog.exec() == QDialog.DialogCode.Accepted and not dialog.same
+            ai_store("corrections.json", f"{audio[0]}|{file}",
+                     {"original": text, "suggested": suggested, "model": model, "used": used,
+                      "changes": [list(c) for c in result["changes"]],
+                      "made": datetime.now().strftime("%Y-%m-%d %H:%M")})
+            if not used:
+                return
+            current = self.current()
+            if current is None or current[0][-1] != file:
+                QMessageBox.information(self, "Suggest correction", "Another call is selected now; the "
+                                        "suggestion was kept in ~/SDS100Monitor/ai/corrections.json.")
+                return
+            self.detail.setPlainText(suggested)
+            self.save_correction()
+        ai.suggest_correction(text, where, done, unsure)
+
     def save_correction(self):
         entry = self.current()
         if entry is None:
             return
         audio, tr = entry
         text = self.detail.toPlainText().strip()
+        before = tr[8] if tr else ""
         row = list(tr) if tr else make_transcript_row(audio, text, "")
         row[8] = text
         row[9] = (row[9].removesuffix(" (corrected)") + " (corrected)").strip()
@@ -11039,6 +12245,8 @@ class TranscriptionWindow(QWidget):
             QMessageBox.warning(self, "Not saved", str(exc))
             return
         entry[1] = row
+        if text != before:
+            self.monitor.learn_correction(row, before)                         # v1.2.16
         self.fill()
         self.show_selected()
 
@@ -13145,6 +14353,12 @@ class IncidentsWindow(QWidget):
         self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         set_css(self.detail, "font-weight:700;color:#8bd6f2;")
         ll.addWidget(self.detail)
+        self.ai_note = make_label("")                   # v1.2.14: the AI assistant's summary
+        self.ai_note.setWordWrap(True)
+        self.ai_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_css(self.ai_note, "color:#c9b8ff;")
+        self.ai_note.setVisible(False)
+        ll.addWidget(self.ai_note)
         self.tabs = QTabWidget()
         self.story = make_label("")
         self.story.setWordWrap(True)
@@ -13195,6 +14409,12 @@ class IncidentsWindow(QWidget):
         self.map_btn.clicked.connect(self.show_places)
         self.map_btn.setEnabled(False)
         row.addWidget(self.map_btn)
+        self.ai_btn = QPushButton("AI SUMMARY")         # v1.2.14
+        self.ai_btn.setToolTip("A few sentences on this incident, written by the AI assistant "
+                               "(Tools → Settings… → Transcription → AI assistant)")
+        self.ai_btn.clicked.connect(self.ai_summary)
+        self.ai_btn.setEnabled(False)
+        row.addWidget(self.ai_btn)
         hint = make_label("Double-click a call to play it. Right-click an incident or a call to fix how calls "
                           "were joined. Drag the bar above to give the list more room.")
         hint.setWordWrap(True)
@@ -13370,6 +14590,7 @@ class IncidentsWindow(QWidget):
             fill_table(self.timeline, [])
             set_text(self.places_note, "")
             self.map_btn.setEnabled(False)
+            self.show_ai_summary(None)
             self.detail_text = ""
             self.bars.setHtml("")
             self.tabs.setTabText(1, "Units over time")
@@ -13386,6 +14607,7 @@ class IncidentsWindow(QWidget):
         set_text(self.detail, summary["headline"] + "\n" + when + ": " + short_list(names, INCIDENT_UNITS_SHOWN)
                  + flags)
         self.detail.setToolTip(", ".join(names))
+        self.show_ai_summary(inc)
         set_text(self.story, f"Type: {INCIDENT_TYPE_LABELS[summary['type']]}"
                  + (" (set by you)" if inc.get("type_override") else "") + "\n"
                  + (f"Note: {inc['note']}\n" if inc.get("note") else "")
@@ -13412,6 +14634,45 @@ class IncidentsWindow(QWidget):
         set_text(self.places_note, ("Places: " + "; ".join(f"{p[6]} ({p[0][11:16]})" for p in places))
                  if places else "No places found in this incident's transcripts.")
         self.map_btn.setEnabled(bool(places))
+
+    def show_ai_summary(self, inc):
+        """v1.2.14: the AI summary of the incident shown, when one was written."""
+        saved = incident_ai_summary(inc) if inc is not None else None
+        self.ai_btn.setEnabled(inc is not None)
+        self.ai_btn.setText("AI SUMMARY AGAIN" if saved else "AI SUMMARY")
+        set_text(self.ai_note, f"AI summary ({saved.get('model', '')}, {saved.get('made', '')}): {saved['text']}"
+                 if saved else "")
+        self.ai_note.setVisible(bool(saved))
+
+    def ai_summary(self):
+        inc = self.current()
+        if inc is None:
+            return
+        ai = self.monitor.ai
+        if not ai.enabled():
+            QMessageBox.information(self, "AI summary", "The AI assistant is off. Choose it in "
+                                    "Tools → Settings… → Transcription → AI assistant.")
+            self.monitor.open_settings("ai")
+            return
+        key = incident_ai_key(inc)
+        self.ai_btn.setEnabled(False)
+        self.ai_btn.setText("WRITING…")
+        set_text(self.ai_note, f"Asking {ai_model_label(ai.options())}… (a model on this PC can take a minute)")
+        self.ai_note.setVisible(True)
+
+        def done(_text, error):
+            try:
+                current = self.current()
+                if current is not None and incident_ai_key(current) == key:
+                    self.show_ai_summary(current)
+                    if error:
+                        set_text(self.ai_note, f"No AI summary: {error}")
+                        self.ai_note.setVisible(True)
+                elif error:
+                    self.monitor.statusBar().showMessage(f"AI summary: {error}", 8000)
+            except RuntimeError:                  # the window was closed
+                pass
+        ai.summarize_incident(inc, done)
 
     def show_places(self):
         inc = self.current()
@@ -13480,6 +14741,8 @@ class IncidentsWindow(QWidget):
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Not saved", str(exc))
             return
+        if saved[8] != (tr[8] if tr else ""):
+            self.monitor.learn_correction(saved, tr[8] if tr else "")            # v1.2.16
         window = getattr(self.monitor, "transcription_window", None)
         if window is not None:
             window.add_transcript(saved)            # keep Transcription in step
@@ -13674,6 +14937,9 @@ class IncidentsWindow(QWidget):
                     f.write(f"Type: {INCIDENT_TYPE_LABELS[inc['summary']['type']]}\n")
                     if inc.get("note"):
                         f.write(f"Note: {inc['note']}\n")
+                    saved = incident_ai_summary(inc)                       # v1.2.14
+                    if saved:
+                        f.write(f"AI summary ({saved.get('model', '')}): {saved['text']}\n")
                     story = incident_story_text(inc["summary"]["story"])
                     if story:
                         f.write("\n" + story + "\n\n")
@@ -17151,6 +18417,1213 @@ def plasma_widget_installed():
         if (base / WIDGET_ID / "metadata.json").exists():
             return base / WIDGET_ID
     return None
+
+
+# ---- Phone remote (v1.2.1) -------------------------------------------------------------------------------
+# Tools → Phone Remote… / Settings → Phone remote. The Monitor serves one phone-sized web page: the scanner's
+# screen and information, the controls (hold, scan, avoid, volume, squelch, keypad, quick keys, number tags)
+# and the PC audio capture as a live stream. Open it in Chrome on Android and "Add to Home screen".
+# Reach: this PC's own network and VPNs such as Tailscale (100.64.0.0/10) or WireGuard (private addresses).
+# Addresses from the internet are refused unless the owner ticks "Allow any address". Every request but the
+# page itself needs the pairing key, which the phone gets from a QR code (in the address's #fragment, so it
+# never appears in a request line) and keeps in its own storage. NEW KEY unpairs every phone.
+import ipaddress  # noqa: E402
+
+REMOTE_DEFAULT_PORT = 8460
+REMOTE_MAX_LISTENERS = 4
+REMOTE_ACTIVE_SECONDS = 15           # a phone that asked in the last 15 s counts as connected
+REMOTE_SCREEN_SECONDS = 6            # keep the scanner's screen polled while a phone shows it
+REMOTE_AUDIO_RATES = (16000, 8000)   # Normal, Data saver
+REMOTE_BAD_KEY_LIMIT = 20            # wrong keys from one address in a minute → refused for 5 minutes
+REMOTE_PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10",                                   # Tailscale and other carrier-grade NAT VPNs
+    "::1/128", "fc00::/7", "fe80::/10")]               # (fd7a:115c:a1e0::/48, Tailscale's IPv6, is in fc00::/7)
+REMOTE_CONTROLS = ("scan", "channel_hold", "system_hold", "dept_hold", "previous", "next", "avoid", "unavoid")
+REMOTE_KEYS = set("ABCMFL<^>0123456789.EYVR")       # the Monitor's own keypad (build_keypad)
+
+
+def remote_client_allowed(address, any_address=False):
+    """True for this PC, its own networks and VPN addresses; any address only when the owner allowed it."""
+    try:
+        ip = ipaddress.ip_address(str(address).split("%")[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return any_address or any(ip in net for net in REMOTE_PRIVATE_NETS)
+
+
+def remote_addresses():
+    """[(address, label)] where a phone can reach this PC: Tailscale first marked, then the home network."""
+    found = []
+    try:
+        out = subprocess.run(["ip", "-o", "addr", "show", "up"], capture_output=True, text=True,
+                             timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[2] not in ("inet", "inet6"):
+            continue
+        name, addr = parts[1], parts[3].split("/")[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if ip.is_loopback or ip.is_link_local or (ip.version == 6 and not ip.is_private):
+            continue
+        if ip in ipaddress.ip_network("100.64.0.0/10") or name.startswith("tailscale"):
+            label = "Tailscale (works away from home)"
+        elif name.startswith(("wg", "tun")):
+            label = f"VPN ({name})"
+        elif ip.is_private:
+            label = f"Home network ({name})"
+        else:
+            label = f"{name} (public address)"
+        found.append((addr, label))
+    if not found:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("192.0.2.1", 9))          # no packet is sent: this only picks the outgoing address
+                found.append((s.getsockname()[0], "Home network"))
+        except OSError:
+            pass
+    order = {"Tailscale": 0, "Home ": 1, "VPN (": 2}
+    found.sort(key=lambda a: next((v for k, v in order.items() if a[1].startswith(k)), 3))
+    return list(dict.fromkeys(found))
+
+
+def remote_url(address, port, key=""):
+    host = f"[{address}]" if ":" in address else address
+    return f"http://{host}:{port}/" + (f"#k={key}" if key else "")
+
+
+# ---- QR code (byte mode, error correction M, versions 1–15) — enough for a pairing address ---------------
+_QR_ECC = [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24]      # codewords per block, level M
+_QR_BLOCKS = [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10]                 # blocks, level M
+
+
+def _qr_gf_mul(x, y):
+    z = 0
+    for i in range(7, -1, -1):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _qr_rs_divisor(degree):
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _qr_gf_mul(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _qr_gf_mul(root, 0x02)
+    return result
+
+
+def _qr_rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _qr_gf_mul(coef, factor)
+    return result
+
+
+def _qr_raw_modules(ver):
+    result = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        n = ver // 7 + 2
+        result -= (25 * n - 10) * n - 55
+        if ver >= 7:
+            result -= 36
+    return result
+
+
+def _qr_data_codewords(ver):
+    return _qr_raw_modules(ver) // 8 - _QR_ECC[ver] * _QR_BLOCKS[ver]
+
+
+def _qr_align_positions(ver, size):
+    if ver == 1:
+        return []
+    n = ver // 7 + 2
+    step = (ver * 8 + n * 3 + 5) // (n * 4 - 4) * 2
+    result, pos = [6], size - 7
+    for _ in range(n - 1):
+        result.insert(1, pos)
+        pos -= step
+    return result
+
+
+def _qr_penalty(m):
+    size, score = len(m), 0
+    lines = m + [list(col) for col in zip(*m)]
+    for line in lines:                                   # runs of five or more
+        run, prev = 0, None
+        for v in line:
+            if v == prev:
+                run += 1
+            else:
+                if run >= 5:
+                    score += run - 2
+                run, prev = 1, v
+        if run >= 5:
+            score += run - 2
+        text = "".join("1" if v else "0" for v in line)
+        score += 40 * (text.count("10111010000") + text.count("00001011101"))
+    for y in range(size - 1):                            # 2×2 blocks
+        for x in range(size - 1):
+            if m[y][x] == m[y][x + 1] == m[y + 1][x] == m[y + 1][x + 1]:
+                score += 3
+    dark = sum(map(sum, m))
+    score += abs(dark * 20 - size * size * 10) // (size * size) * 10
+    return score
+
+
+def qr_matrix(text):
+    """The QR code for `text` as rows of booleans (True = dark), without the quiet zone."""
+    data = text.encode("utf-8")
+    for ver in range(1, len(_QR_ECC)):
+        count_bits = 8 if ver < 10 else 16
+        if 4 + count_bits + 8 * len(data) <= _qr_data_codewords(ver) * 8:
+            break
+    else:
+        raise ValueError("text too long for a QR code here")
+    capacity = _qr_data_codewords(ver) * 8
+    bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in range(count_bits - 1, -1, -1)]
+    for b in data:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, capacity - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    codewords = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(codewords) < capacity // 8:
+        codewords.append(pad)
+        pad ^= 0xEC ^ 0x11
+    # error correction, interleaved
+    blocks_n, ecc_len = _QR_BLOCKS[ver], _QR_ECC[ver]
+    raw = _qr_raw_modules(ver) // 8
+    short_n = blocks_n - raw % blocks_n
+    short_len = raw // blocks_n
+    divisor = _qr_rs_divisor(ecc_len)
+    blocks, k = [], 0
+    for i in range(blocks_n):
+        dat = codewords[k:k + short_len - ecc_len + (0 if i < short_n else 1)]
+        k += len(dat)
+        ecc = _qr_rs_remainder(dat, divisor)
+        if i < short_n:
+            dat = dat + [0]
+        blocks.append(dat + ecc)
+    final = [blk[i] for i in range(len(blocks[0])) for j, blk in enumerate(blocks)
+             if i != short_len - ecc_len or j >= short_n]
+    # function patterns
+    size = ver * 4 + 17
+    mods = [[False] * size for _ in range(size)]
+    func = [[False] * size for _ in range(size)]
+
+    def put(x, y, dark):
+        mods[y][x], func[y][x] = dark, True
+    for i in range(size):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                if 0 <= cx + dx < size and 0 <= cy + dy < size:
+                    put(cx + dx, cy + dy, max(abs(dx), abs(dy)) not in (2, 4))
+    align = _qr_align_positions(ver, size)
+    last = len(align) - 1
+    for i, ax in enumerate(align):
+        for j, ay in enumerate(align):
+            if (i, j) in ((0, 0), (0, last), (last, 0)):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    put(ax + dx, ay + dy, max(abs(dx), abs(dy)) != 1)
+
+    def format_bits(mask):
+        d = (0 << 3) | mask                              # level M = 0
+        rem = d
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        return ((d << 10) | rem) ^ 0x5412
+
+    def draw_format(mask):
+        b = format_bits(mask)
+        bit = lambda i: (b >> i) & 1 == 1                # noqa: E731
+        for i in range(6):
+            put(8, i, bit(i))
+        put(8, 7, bit(6))
+        put(8, 8, bit(7))
+        put(7, 8, bit(8))
+        for i in range(9, 15):
+            put(14 - i, 8, bit(i))
+        for i in range(8):
+            put(size - 1 - i, 8, bit(i))
+        for i in range(8, 15):
+            put(8, size - 15 + i, bit(i))
+        put(8, size - 8, True)
+    draw_format(0)                                       # reserves the format areas
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        vb = (ver << 12) | rem
+        for i in range(18):
+            dark = (vb >> i) & 1 == 1
+            a, c = size - 11 + i % 3, i // 3
+            put(a, c, dark)
+            put(c, a, dark)
+    # data, in the zig-zag order
+    i, right = 0, size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                upward = ((right + 1) & 2) == 0
+                y = size - 1 - vert if upward else vert
+                if not func[y][x] and i < len(final) * 8:
+                    mods[y][x] = (final[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+    masks = (lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+             lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+             lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+             lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0)
+    best = None
+    for n, fn in enumerate(masks):
+        trial = [[mods[y][x] ^ (not func[y][x] and fn(x, y)) for x in range(size)] for y in range(size)]
+        saved = mods
+        mods = trial
+        draw_format(n)
+        score = _qr_penalty(mods)
+        if best is None or score < best[0]:
+            best = (score, [row[:] for row in mods])
+        mods = saved
+    return best[1]
+
+
+def qr_image(text, scale=6, border=4):
+    """The QR code as a QImage (black on white, with the quiet zone)."""
+    m = qr_matrix(text)
+    side = (len(m) + 2 * border) * scale
+    img = QImage(side, side, QImage.Format.Format_RGB32)
+    img.fill(QColor("#ffffff"))
+    p = QPainter(img)
+    for y, row in enumerate(m):
+        for x, dark in enumerate(row):
+            if dark:
+                p.fillRect((x + border) * scale, (y + border) * scale, scale, scale, QColor("#000000"))
+    p.end()
+    return img
+
+
+# ---- Audio for the phone ---------------------------------------------------------------------------------
+def pcm_to_s16_mono(data, sample_format, channels):
+    """Raw PCM from the capture → array('h') mono (first channel; the scanner's audio is mono)."""
+    if sample_format == "s16le":
+        a = array("h")
+        a.frombytes(data[:len(data) - len(data) % 2])
+        if sys.byteorder == "big":
+            a.byteswap()
+    elif sample_format == "s32le":
+        b = array("i")
+        b.frombytes(data[:len(data) - len(data) % 4])
+        if sys.byteorder == "big":
+            b.byteswap()
+        a = array("h", (v >> 16 for v in b))
+    elif sample_format == "f32le":
+        b = array("f")
+        b.frombytes(data[:len(data) - len(data) % 4])
+        if sys.byteorder == "big":
+            b.byteswap()
+        a = array("h", (max(-32768, min(32767, int(v * 32767))) for v in b))
+    elif sample_format == "u8":
+        a = array("h", ((v - 128) << 8 for v in data))
+    else:
+        return array("h")
+    channels = max(1, int(channels or 1))
+    return a[::channels] if channels > 1 else a
+
+
+class RemoteAudioConverter:
+    """Cuts the capture's rate down for one phone: box-average of `factor` samples (a simple low-pass), with
+    the samples left over carried to the next piece."""
+
+    def __init__(self, src_rate, wanted):
+        self.factor = max(1, round(src_rate / wanted)) if src_rate else 1
+        self.rate = src_rate / self.factor if src_rate else wanted
+        self.carry = array("h")
+
+    def convert(self, mono):
+        f = self.factor
+        if f == 1:
+            return mono.tobytes() if sys.byteorder == "little" else self._le(mono)
+        s = self.carry + mono
+        usable = len(s) - len(s) % f
+        self.carry = s[usable:]
+        s = s[:usable]
+        out = array("h", (sum(group) // f for group in zip(*(s[i::f] for i in range(f)))))
+        return out.tobytes() if sys.byteorder == "little" else self._le(out)
+
+    @staticmethod
+    def _le(a):
+        a = array("h", a)
+        a.byteswap()
+        return a.tobytes()
+
+
+class RemoteListener:
+    def __init__(self, wanted):
+        self.wanted = wanted
+        self.chunks = queue.Queue(maxsize=200)          # about 4–10 s; a phone that falls behind loses audio
+        self.converter = None
+        self.source = None                              # (format, rate, channels) the converter was made for
+        self.dropped = 0
+
+    def feed(self, sample_format, rate, channels, data):
+        if self.source != (sample_format, rate, channels):
+            self.source = (sample_format, rate, channels)
+            self.converter = RemoteAudioConverter(rate, self.wanted)
+            self.put(("rate", self.converter.rate))
+        self.put(("pcm", self.converter.convert(pcm_to_s16_mono(data, sample_format, channels))))
+
+    def put(self, item):
+        try:
+            self.chunks.put_nowait(item)
+        except queue.Full:
+            self.dropped += 1
+
+
+def remote_audio_max(model):
+    """(volume, squelch) highest settings: SDS200 0–29 / 0–19, SDS100 and SDS150 0–15."""
+    return (29, 19) if str(model or "").upper().startswith("SDS200") else (15, 15)
+
+
+def remote_screen(parsed, code="GST"):
+    """The scanner's screen for the phone: [{text, big, rev}] and the alert LED colour."""
+    if not parsed:
+        return None
+    lines = []
+    for large, text, modes in parsed["lines"]:
+        plain = screen_line_text(text)
+        rev = "".join("1" if c == "*" else "0" for c in modes)
+        lines.append({"text": plain, "big": bool(large), "rev": rev if "1" in rev else ""})
+    led = parsed["extra"].get("LED1", "") if code == "GST" else ""
+    name = LED_COLOURS[int(led)] if led.isdigit() and int(led) < len(LED_COLOURS) else "Off"
+    return {"lines": lines, "led": LED_HEX.get(name, ""), "menu": parsed["extra"].get("WF_MODE", "") == "2"}
+
+
+REMOTE_INFO_KEYS = ("Favorites List", "System", "Department", "Channel", "Site", "Frequency", "Talkgroup",
+                    "Unit ID", "Mode", "Modulation", "Service Type", "RSSI", "Signal Bars", "Hold", "Avoid",
+                    "Attenuator", "Volume", "Squelch", "Battery", "Reception Start", "Duration")
+
+
+def remote_state(monitor, server):
+    """What the phone shows. Made on the main thread (RemoteServer.refresh), read by the server's threads."""
+    values = monitor.info_now()
+    vol_max, sql_max = remote_audio_max(getattr(monitor, "scanner_model", ""))
+    fqk = getattr(monitor, "remote_fqk", None)
+    names = {}
+    if fqk:
+        try:
+            names = manager_key_names(load_manager_keys(), "FQK")
+        except Exception:
+            names = {}
+    audio = getattr(monitor, "audio", None)
+    capture_on = bool(audio is not None and audio.running)
+    last = getattr(monitor, "last_avoided", None)
+    return {
+        "version": VERSION,
+        "connected": bool(getattr(monitor, "connected", False)),
+        "model": str(getattr(monitor, "scanner_model", "") or ""),
+        "receiving": bool(getattr(monitor, "reception", None)),
+        "info": {k: str(values.get(k, "") or "") for k in REMOTE_INFO_KEYS},
+        "vol_max": vol_max, "sql_max": sql_max,
+        "screen": getattr(monitor, "remote_screen_now", None),
+        "screen_age": round(time.monotonic() - monitor.remote_screen_at, 1)
+        if getattr(monitor, "remote_screen_at", None) else None,
+        "can_hold": bool(getattr(monitor, "current_channel_index", None)
+                         and getattr(monitor, "current_channel_type", None)),
+        "last_avoided": last[2] if last else "",
+        "fqk": [{"key": n, "on": st == 2, "name": names.get(n, "")} for n, st in enumerate(fqk) if st in (1, 2)]
+        if fqk else None,
+        "tags": server.tag_choices,
+        "message": server.message,
+        "audio": {"allowed": server.audio_allowed, "capture": capture_on,
+                  "streaming": bool(audio is not None and audio.streaming),
+                  "listeners": len(server.listeners)},
+    }
+
+
+class RemoteServer(QObject):
+    """The phone remote's web server (v1.2.1). Off until turned on in Settings → Phone remote."""
+    action_requested = pyqtSignal(object)
+    changed = pyqtSignal()                       # started, stopped, a phone came or went
+
+    def __init__(self, monitor):
+        super().__init__(monitor)
+        self.monitor = monitor
+        self.httpd = None
+        self.error = ""
+        self.state = {}
+        self.state_lock = threading.Lock()
+        self.asked = 0.0                         # time.monotonic() of the last phone question
+        self.screen_asked = 0.0
+        self.screen_wanted = False
+        self.clients = {}                        # address → last time
+        self.listeners = []
+        self.listen_lock = threading.Lock()
+        self.bad = {}                            # address → [times of wrong keys]
+        self.message = ""
+        self.tag_choices = []
+        self.tags_read = float("-inf")
+        self.was_active = False
+        self.action_requested.connect(self.act)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+
+    # ---- settings ----------------------------------------------------------------------------------------
+    def setting(self, key, default):
+        return self.monitor.settings.value("remote/" + key, default)
+
+    @property
+    def enabled(self):
+        return str(self.setting("enabled", "false")).lower() == "true"
+
+    @property
+    def any_address(self):
+        return str(self.setting("any_address", "false")).lower() == "true"
+
+    @property
+    def audio_allowed(self):
+        return str(self.setting("audio", "true")).lower() == "true"
+
+    def port(self):
+        return int_or(self.setting("port", REMOTE_DEFAULT_PORT), REMOTE_DEFAULT_PORT)
+
+    @property
+    def key(self):
+        key = str(self.setting("key", "") or "")
+        if len(key) < 32:
+            key = self.new_key()
+        return key
+
+    def new_key(self):
+        """A new pairing key: every phone paired before has to scan the new QR code."""
+        key = os.urandom(16).hex()
+        self.monitor.settings.setValue("remote/key", key)
+        self.monitor.settings.sync()
+        return key
+
+    # ---- start / stop ------------------------------------------------------------------------------------
+    def restart(self):
+        self.shutdown()
+        self.start()
+
+    def start(self):
+        if self.httpd is not None or not self.enabled:
+            return
+        self.error = ""
+        key = self.key
+        srv = self
+        try:
+            self.httpd = _RemoteHTTPServer(("::" if socket.has_ipv6 else "0.0.0.0", self.port()),
+                                           _remote_handler(srv))
+        except (OSError, ValueError) as exc:
+            try:                                  # no IPv6 on this PC: IPv4 only
+                self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port()), _remote_handler(srv))
+            except (OSError, ValueError) as exc2:
+                self.httpd = None
+                self.error = f"Couldn't use port {self.port()}: {exc2 or exc}"
+                self.changed.emit()
+                return
+        self.httpd.daemon_threads = True
+        del key
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.timer.start(300)
+        self.changed.emit()
+
+    def shutdown(self):
+        if self.httpd is not None:
+            httpd, self.httpd = self.httpd, None
+            with self.listen_lock:
+                for listener in self.listeners:
+                    listener.put(None)
+            httpd.shutdown()
+            httpd.server_close()
+        self.timer.stop()
+        self.clients.clear()
+        self.set_screen_wanted(False)
+        self.changed.emit()
+
+    @property
+    def running(self):
+        return self.httpd is not None
+
+    # ---- who is connected --------------------------------------------------------------------------------
+    def phones(self):
+        now = time.monotonic()
+        return sorted(a for a, t in self.clients.items() if now - t < REMOTE_ACTIVE_SECONDS)
+
+    def status_text(self):
+        if not self.enabled:
+            return "Off"
+        if self.httpd is None:
+            return self.error or "Not running"
+        phones, ears = self.phones(), len(self.listeners)
+        text = f"Listening on port {self.httpd.server_address[1]}"
+        if phones:
+            text += f" • {len(phones)} phone{'s' if len(phones) != 1 else ''} connected ({', '.join(phones)})"
+        if ears:
+            text += f" • {ears} listening to audio"
+        return text
+
+    def bad_key(self, address):
+        now = time.monotonic()
+        times = [t for t in self.bad.get(address, []) if now - t < 300]
+        times.append(now)
+        self.bad[address] = times
+
+    def blocked(self, address):
+        now = time.monotonic()
+        recent = [t for t in self.bad.get(address, []) if now - t < 60]
+        return len(recent) >= REMOTE_BAD_KEY_LIMIT or (
+            len(self.bad.get(address, [])) >= REMOTE_BAD_KEY_LIMIT and now - self.bad[address][-1] < 300)
+
+    def seen(self, address, screen=False):
+        now = time.monotonic()
+        self.asked = now
+        self.clients[address] = now
+        if screen:
+            self.screen_asked = now
+
+    # ---- main thread -------------------------------------------------------------------------------------
+    def refresh(self):
+        """Every 0.3 s while running: the phone's state, screen polling, and who is connected."""
+        now = time.monotonic()
+        active = now - self.asked < REMOTE_ACTIVE_SECONDS or bool(self.listeners)
+        if active:
+            if now - self.tags_read > 30:
+                self.tags_read = now
+                try:
+                    self.tag_choices = [{"label": label, "tags": list(tags)}
+                                        for label, tags in manager_tag_choices(load_manager_keys())]
+                except Exception:
+                    self.tag_choices = []
+            try:
+                state = remote_state(self.monitor, self)
+            except Exception as exc:              # never let the phone stop the Monitor
+                state = {"error": str(exc), "version": VERSION}
+            with self.state_lock:
+                self.state = state
+        self.set_screen_wanted(now - self.screen_asked < REMOTE_SCREEN_SECONDS)
+        if active != self.was_active:
+            self.was_active = active
+            self.changed.emit()
+        elif active and int(now) % 5 == 0 and int(now) != getattr(self, "_last_tick", None):
+            self._last_tick = int(now)
+            self.changed.emit()                   # keeps the status line's phone count current
+
+    def snapshot(self):
+        with self.state_lock:
+            return dict(self.state)
+
+    def set_screen_wanted(self, on):
+        if on == self.screen_wanted:
+            return
+        self.screen_wanted = on
+        mirror = getattr(self.monitor, "screen_mirror", None)
+        if mirror is not None:
+            mirror.update_polling()
+
+    def say(self, text):
+        self.message = f"{datetime.now():%H:%M:%S} {text}"
+
+    def act(self, req):
+        """A button pressed on the phone (already checked by check_action), on the main thread."""
+        m = self.monitor
+        do = req["do"]
+        if not getattr(m, "connected", False) and do != "fqk_read":
+            self.say("The scanner isn't connected.")
+            return
+        if do == "control":
+            a = req["action"]
+            m.control(a + "_now" if a in ("avoid", "unavoid") else a)
+            self.say({"scan": "Scan", "channel_hold": "Channel hold", "system_hold": "System hold",
+                      "dept_hold": "Department hold", "previous": "Previous channel", "next": "Next channel",
+                      "avoid": "Avoid", "unavoid": "Remove avoid"}[a] + " sent.")
+        elif do == "key":
+            m.send_key(req["key"])
+            self.say(f"Key {req['key']} sent.")
+        elif do in ("volume", "squelch"):
+            cmd = "VOL" if do == "volume" else "SQL"
+            value = req["value"]
+            slider = m.audio_sliders.get(cmd)
+            if slider is not None:
+                slider.blockSignals(True)
+                slider.setValue(value)
+                slider.blockSignals(False)
+            m.audio_changed(cmd, value)              # sends after 0.3 s, like the desktop slider
+            self.say(f"{'Volume' if cmd == 'VOL' else 'Squelch'} {value}.")
+        elif do == "jnt":
+            for spin, v in zip(m.jnt_boxes, req["tags"]):
+                spin.setValue(-1 if v is None else v)
+            m.jump_number_tag()
+            self.say("Going to number tag " + "/".join("—" if v is None else str(v) for v in req["tags"]) + "…")
+        elif do == "fqk_read":
+            if m.queue("FQK"):
+                self.say("Reading the Favorites List quick keys…")
+            else:
+                self.say("The scanner isn't connected.")
+        elif do == "fqk_toggle":
+            statuses = getattr(m, "remote_fqk", None)
+            k = req["key"]
+            if not statuses or statuses[k] not in (1, 2):
+                self.say(f"Quick key {k} isn't in use; read the quick keys again.")
+                return
+            new = list(statuses)
+            new[k] = 1 if statuses[k] == 2 else 2
+            if m.queue("FQK," + ",".join(str(v) for v in new)):
+                m.remote_fqk = new                   # shown at once; the scanner's reply confirms it
+                self.say(f"Quick key {k} {'on' if new[k] == 2 else 'off'}.")
+
+    def fqk_reply(self, body):
+        """REPLY: FQK,… → the 100 statuses (0 none, 1 off, 2 on); OK after a change → read again."""
+        if body.strip() == "OK":
+            self.monitor.queue("FQK")
+            return
+        values = [v.strip() for v in body.split(",")]
+        if len(values) >= 100 and all(v.isdigit() for v in values[-100:]):
+            self.monitor.remote_fqk = [int(v) for v in values[-100:]]
+
+    def jnt_result(self, ok, tags):
+        self.say(f"✓ Went to number tag {tags}." if ok else
+                 f"Nothing has number tag {tags} (give lists, systems and channels number tags in SDS-Manager).")
+
+    # ---- audio (from AudioCapture.read, main thread) -----------------------------------------------------
+    def audio_tap(self, capture, data):
+        if not self.listeners:
+            return
+        with self.listen_lock:
+            for listener in self.listeners:
+                listener.feed(capture.fmt_name, capture.rate, capture.channels, data)
+
+    def add_listener(self, wanted):
+        with self.listen_lock:
+            if len(self.listeners) >= REMOTE_MAX_LISTENERS:
+                return None
+            listener = RemoteListener(wanted)
+            self.listeners.append(listener)
+            return listener
+
+    def remove_listener(self, listener):
+        with self.listen_lock:
+            if listener in self.listeners:
+                self.listeners.remove(listener)
+
+
+def check_action(body):
+    """The phone's request, checked: a dict for RemoteServer.act, or a reason string."""
+    if not isinstance(body, dict):
+        return "bad request"
+    do = body.get("do")
+    if do == "control":
+        a = body.get("action")
+        return {"do": do, "action": a} if a in REMOTE_CONTROLS else "unknown control"
+    if do == "key":
+        k = body.get("key")
+        return {"do": do, "key": k} if isinstance(k, str) and len(k) == 1 and k in REMOTE_KEYS else "unknown key"
+    if do in ("volume", "squelch"):
+        v = body.get("value")
+        top = 29 if do == "volume" else 19
+        return {"do": do, "value": v} if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= top \
+            else "value out of range"
+    if do == "jnt":
+        tags = body.get("tags")
+        if not isinstance(tags, list) or len(tags) != 3:
+            return "three number tags needed"
+        out = []
+        for v, top in zip(tags, (99, 99, 999)):
+            if v is None or v == "":
+                out.append(None)
+            elif isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= top:
+                out.append(v)
+            else:
+                return "number tag out of range"
+        return {"do": do, "tags": out} if any(v is not None for v in out) else "enter at least one number tag"
+    if do == "fqk_read":
+        return {"do": do}
+    if do == "fqk_toggle":
+        k = body.get("key")
+        return {"do": do, "key": k} if isinstance(k, int) and not isinstance(k, bool) and 0 <= k <= 99 \
+            else "quick key out of range"
+    return "unknown request"
+
+
+class _RemoteHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        try:                                     # IPv4 and IPv6 on one socket
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except (OSError, AttributeError):
+            pass
+        super().server_bind()
+
+
+def _remote_handler(srv):
+    class H(BaseHTTPRequestHandler):
+        server_version = "SDS100Monitor"
+        sys_version = ""
+
+        def log_message(self, *a):
+            pass
+
+        def client(self):
+            addr = self.client_address[0]
+            return addr[7:] if addr.startswith("::ffff:") else addr
+
+        def reply(self, code, body, ctype="application/json", extra=()):
+            data = body if isinstance(body, bytes) else (
+                json.dumps(body).encode() if ctype == "application/json" else str(body).encode())
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except OSError:
+                pass
+
+        def gate(self, need_key=True):
+            """None when the request may go on; otherwise it has been answered."""
+            addr = self.client()
+            if not remote_client_allowed(addr, srv.any_address):
+                self.reply(403, {"error": "This address isn't on your network or VPN. Turn on 'Allow any "
+                                          "address' in the Monitor only if you know why you need it."})
+                return False
+            if not need_key:
+                return True
+            if srv.blocked(addr):
+                self.reply(429, {"error": "too many wrong keys; try again in 5 minutes"})
+                return False
+            given = self.headers.get("X-Key", "")
+            if not hmac.compare_digest(given.encode(), srv.key.encode()):
+                srv.bad_key(addr)
+                self.reply(401, {"error": "not paired"})
+                return False
+            return True
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html"):
+                if self.gate(need_key=False):
+                    self.reply(200, REMOTE_PAGE.replace("__VERSION__", VERSION), "text/html; charset=utf-8",
+                               (("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; "
+                                 "style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"),))
+                return
+            if path == "/manifest.json":
+                if self.gate(need_key=False):
+                    self.reply(200, REMOTE_MANIFEST, "application/manifest+json")
+                return
+            if path == "/icon.svg":
+                if self.gate(need_key=False):
+                    icon = Path(__file__).with_name("sds100-monitor.svg")
+                    self.reply(200, icon.read_bytes() if icon.exists() else b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+                               "image/svg+xml")
+                return
+            if path == "/api/state":
+                if self.gate():
+                    q = parse_qs(urlparse(self.path).query)
+                    srv.seen(self.client(), screen=(q.get("screen") or ["0"])[0] == "1")
+                    self.reply(200, srv.snapshot())
+                return
+            if path == "/api/audio":
+                if self.gate():
+                    self.stream_audio()
+                return
+            self.reply(404, {"error": "not found"})
+
+        def do_POST(self):
+            if urlparse(self.path).path != "/api/action":
+                return self.reply(404, {"error": "not found"})
+            if not self.gate():
+                return
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(min(n, 4096)) or b"null")
+            except (ValueError, OSError):
+                return self.reply(400, {"error": "bad request"})
+            req = check_action(body)
+            if isinstance(req, str):
+                return self.reply(400, {"error": req})
+            srv.seen(self.client())
+            srv.action_requested.emit(req)
+            self.reply(200, {"ok": True})
+
+        def stream_audio(self):
+            if not srv.audio_allowed:
+                return self.reply(403, {"error": "Listening on the phone is turned off in the Monitor."})
+            q = parse_qs(urlparse(self.path).query)
+            wanted = int_or((q.get("rate") or ["16000"])[0], 16000)
+            wanted = wanted if wanted in REMOTE_AUDIO_RATES else 16000
+            listener = srv.add_listener(wanted)
+            if listener is None:
+                return self.reply(503, {"error": f"{REMOTE_MAX_LISTENERS} phones are listening already."})
+            srv.changed.emit()
+            self.close_connection = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Format", "s16le mono; a 'rate' line then audio")
+                self.end_headers()
+                # The body: 8-byte frames. b"R" + 3 pad + float32 rate (when the rate changes),
+                # or b"P" + 3 pad + uint32 length, then that many bytes of s16le mono.
+                while srv.httpd is not None:
+                    try:
+                        item = listener.chunks.get(timeout=2)
+                    except queue.Empty:
+                        self.wfile.write(b"K\0\0\0\0\0\0\0")    # keep-alive: says the stream is still open
+                        self.wfile.flush()
+                        srv.seen(self.client())
+                        continue
+                    if item is None:
+                        break
+                    kind, value = item
+                    if kind == "rate":
+                        self.wfile.write(b"R\0\0\0" + struct.pack("<f", float(value)))
+                    elif value:
+                        self.wfile.write(b"P\0\0\0" + struct.pack("<I", len(value)) + value)
+                    self.wfile.flush()
+                    srv.seen(self.client())
+            except OSError:
+                pass                              # the phone stopped listening
+            finally:
+                srv.remove_listener(listener)
+                srv.changed.emit()
+    return H
+
+
+REMOTE_MANIFEST = json.dumps({
+    "name": "SDS100 Remote", "short_name": "SDS Remote", "start_url": "/", "display": "standalone",
+    "background_color": "#0f141b", "theme_color": "#0f141b",
+    "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]})
+
+
+REMOTE_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f141b"><meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.json"><link rel="icon" href="/icon.svg">
+<title>SDS100 Remote</title>
+<style>
+:root{--bg:#0f141b;--panel:#18212c;--line:#2a3442;--text:#e6edf5;--dim:#93a4b8;--blue:#2167b1;--green:#1b8a5a;
+--orange:#bd6b23;--purple:#7654a6;--grey:#536779;--key:#344d71;--red:#c23b3b}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.35 system-ui,Roboto,sans-serif}
+body{padding:env(safe-area-inset-top) 10px calc(env(safe-area-inset-bottom) + 14px)}
+header{display:flex;align-items:center;gap:8px;padding:10px 2px 8px;position:sticky;top:0;background:var(--bg);z-index:5}
+header h1{font-size:16px;margin:0;flex:1}
+#dot{width:12px;height:12px;border-radius:50%;background:#555;flex:none}
+#dot.ok{background:#3ddc84}#dot.rx{background:#ffb02e;box-shadow:0 0 8px #ffb02e}#dot.bad{background:var(--red)}
+#status{color:var(--dim);font-size:13px;text-align:right}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px;margin:8px 0}
+.seg{display:flex;gap:6px;margin-bottom:8px}
+.seg button{flex:1;background:#222c38;color:var(--dim);border:1px solid var(--line);border-radius:8px;padding:7px;font-weight:600}
+.seg button.on{background:var(--key);color:#fff;border-color:#4a6a96}
+#screen{background:#05080c;border-radius:8px;padding:8px 6px;font:13px/1.25 ui-monospace,"DejaVu Sans Mono",monospace;
+white-space:pre;overflow-x:auto;min-height:150px;color:#dfe8f2;position:relative}
+#screen .big{font-size:17px;font-weight:700;line-height:1.3}
+#screen .rev{background:#dfe8f2;color:#05080c}
+#led{position:absolute;right:8px;top:6px;width:12px;height:12px;border-radius:50%}
+#info{display:grid;grid-template-columns:auto 1fr;gap:3px 10px;font-size:14px}
+#info .k{color:var(--dim)}#info .v{font-weight:600;word-break:break-word}
+#info .big{font-size:20px;color:#8bd6f2}
+.btns{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+.btns.k3{grid-template-columns:repeat(3,1fr)}
+button.b{border:0;border-radius:9px;color:#fff;font-weight:700;font-size:14px;padding:13px 4px;min-height:48px;
+background:var(--key);touch-action:manipulation}
+button.b:active{filter:brightness(1.35);transform:scale(.97)}
+button.b:disabled{background:#414750;color:#9ca4b0}
+.green{background:var(--green)!important}.blue{background:var(--blue)!important}.orange{background:var(--orange)!important}
+.purple{background:var(--purple)!important}.grey{background:var(--grey)!important}.red{background:var(--red)!important}
+.row{display:flex;align-items:center;gap:10px;margin:6px 0}
+.row label{width:72px;font-weight:700;font-size:13px}
+.row input[type=range]{flex:1;height:34px;accent-color:#4a90d9}
+.row output{width:28px;text-align:right;font-weight:700}
+#listen{width:100%;font-size:16px}
+#listenInfo{color:var(--dim);font-size:13px;margin-top:6px}
+select,input[type=number]{background:#222c38;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px;font-size:15px}
+.qk{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.qk button{min-height:54px;font-size:13px;padding:6px 2px;line-height:1.15}
+.qk button small{display:block;font-weight:400;font-size:10px;opacity:.85;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qk button.off{background:#414750;color:#d7dde5}
+.tags{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:6px 0}
+.tags input{width:100%}
+.tags span{display:block;color:var(--dim);font-size:12px;margin-bottom:3px}
+#msg{color:#7ee3a5;font-size:13px;min-height:18px;margin:6px 2px}
+.note{color:var(--dim);font-size:13px}
+.hidden{display:none!important}
+#pair{position:fixed;inset:0;background:var(--bg);z-index:20;padding:30px 20px;display:flex;flex-direction:column;gap:14px}
+#pair input{width:100%;font-size:15px}
+</style></head><body>
+<div id="pair" class="hidden">
+  <h2>Pair this phone</h2>
+  <p>In SDS100 Monitor on the PC, open <b>Tools → Phone Remote…</b> and scan its QR code with this phone's camera.
+  The phone remembers the pairing.</p>
+  <p class="note">No camera? Paste the pairing key shown under the QR code:</p>
+  <input id="pairKey" placeholder="pairing key" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button class="b green" id="pairGo">PAIR</button>
+  <p class="note" id="pairMsg"></p>
+</div>
+
+<header><span id="dot"></span><h1>SDS100 Remote</h1><span id="status">…</span></header>
+
+<div class="card">
+  <div class="seg"><button id="tabScreen" class="on">Scanner screen</button><button id="tabInfo">Information</button></div>
+  <div id="screen"><span id="led"></span><span id="screenText">Waiting for the scanner's screen…</span></div>
+  <div id="info" class="hidden"></div>
+</div>
+
+<div class="card">
+  <button class="b green" id="listen">▶ LISTEN</button>
+  <div class="row" style="margin-top:8px"><label for="quality">Quality</label>
+    <select id="quality" style="flex:1"><option value="16000">Normal (16 kHz, about 115 MB an hour)</option>
+    <option value="8000">Data saver (8 kHz, about 58 MB an hour)</option></select></div>
+  <div id="listenInfo">Plays what the Monitor's PC audio capture hears.</div>
+</div>
+
+<div class="card">
+  <div class="btns">
+    <button class="b green" data-c="scan">SCAN</button>
+    <button class="b" data-c="channel_hold">CH<br>HOLD</button>
+    <button class="b" data-c="system_hold">SYS<br>HOLD</button>
+    <button class="b" data-c="dept_hold">DEPT<br>HOLD</button>
+    <button class="b grey" data-c="previous">◀ CH</button>
+    <button class="b grey" data-c="next">CH ▶</button>
+    <button class="b orange" data-c="avoid">AVOID</button>
+    <button class="b orange" data-c="unavoid">UN-<br>AVOID</button>
+  </div>
+  <div class="row" style="margin-top:12px"><label>VOLUME</label><input type="range" id="vol" min="0" max="15" step="1"><output id="volOut">—</output></div>
+  <div class="row"><label>SQUELCH</label><input type="range" id="sql" min="0" max="15" step="1"><output id="sqlOut">—</output></div>
+</div>
+
+<div class="card">
+  <div class="seg"><button id="tabKeys" class="on">Keypad</button><button id="tabQk">Quick keys</button><button id="tabTag">Number tag</button></div>
+  <div id="pKeys" class="btns k3">
+    <button class="b blue" data-k="A">SYSTEM</button><button class="b blue" data-k="B">DEPT</button><button class="b blue" data-k="C">CHANNEL</button>
+    <button class="b purple" data-k="M">MENU</button><button class="b purple" data-k="F">FUNC</button><button class="b orange" data-k="L">AVOID</button>
+    <button class="b grey" data-k="&lt;">◀ KNOB</button><button class="b grey" data-k="^">PUSH</button><button class="b grey" data-k="&gt;">KNOB ▶</button>
+    <button class="b" data-k="1">1</button><button class="b" data-k="2">2</button><button class="b" data-k="3">3</button>
+    <button class="b" data-k="4">4</button><button class="b" data-k="5">5</button><button class="b" data-k="6">6</button>
+    <button class="b" data-k="7">7</button><button class="b" data-k="8">8</button><button class="b" data-k="9">9</button>
+    <button class="b grey" data-k=".">./NO</button><button class="b" data-k="0">0</button><button class="b green" data-k="E">E/YES</button>
+    <button class="b grey" data-k="Y">REPLAY</button><button class="b grey" data-k="V">LIGHT</button><button class="b grey" data-k="R">RANGE</button>
+  </div>
+  <div id="pQk" class="hidden">
+    <div class="row"><button class="b" id="qkRead" style="flex:1">READ FROM SCANNER</button></div>
+    <p class="note">Favorites List quick keys. Green = scanned. Tap to turn one on or off.</p>
+    <div class="qk" id="qkGrid"></div>
+  </div>
+  <div id="pTag" class="hidden">
+    <select id="tagPick" style="width:100%"></select>
+    <div class="tags">
+      <label><span>Favorites list</span><input type="number" id="t0" min="0" max="99" inputmode="numeric"></label>
+      <label><span>System</span><input type="number" id="t1" min="0" max="99" inputmode="numeric"></label>
+      <label><span>Channel</span><input type="number" id="t2" min="0" max="999" inputmode="numeric"></label>
+    </div>
+    <button class="b green" id="tagGo" style="width:100%">GO</button>
+    <p class="note">A number tag isn't a quick key. Leave a box empty to leave that tag out.</p>
+  </div>
+</div>
+<div id="msg"></div>
+<p class="note" id="ver"></p>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let KEY="";
+try{KEY=localStorage.getItem("sdsKey")||"";}catch(e){}
+const frag=new URLSearchParams(location.hash.slice(1));
+if(frag.get("k")){KEY=frag.get("k");try{localStorage.setItem("sdsKey",KEY);}catch(e){}history.replaceState(null,"","/");}
+let state=null,showScreen=true,dragging={vol:0,sql:0},lastOk=0,polling=false;
+
+function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function buzz(){try{navigator.vibrate&&navigator.vibrate(12);}catch(e){}}
+function msg(t,bad){const m=$("msg");m.textContent=t;m.style.color=bad?"#ff9e91":"#7ee3a5";}
+function needPair(text){$("pair").classList.remove("hidden");$("pairMsg").textContent=text||"";}
+
+async function api(path,body){
+  const r=await fetch(path,{method:body?"POST":"GET",cache:"no-store",
+    headers:{"X-Key":KEY,"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+  if(r.status===401){needPair("This phone isn't paired, or the Monitor made a new key. Scan the QR code again.");throw new Error("not paired");}
+  if(!r.ok){let e="error "+r.status;try{e=(await r.json()).error||e;}catch(x){}throw new Error(e);}
+  return r.json();
+}
+async function send(body){buzz();try{await api("/api/action",body);}catch(e){msg(e.message,true);}}
+
+async function poll(){
+  if(polling||!KEY)return;polling=true;
+  try{state=await api("/api/state?screen="+(showScreen&&!document.hidden?1:0));lastOk=Date.now();draw();}
+  catch(e){if(e.message!=="not paired"){$("dot").className="bad";$("status").textContent="Can't reach the Monitor";}}
+  finally{polling=false;}
+}
+
+function draw(){
+  const s=state;if(!s)return;
+  if(s.error){$("status").textContent=s.error;return;}
+  $("dot").className=!s.connected?"bad":s.receiving?"rx":"ok";
+  $("status").textContent=!s.connected?"Scanner not connected":(s.receiving?"Receiving":"Connected")+(s.model?" • "+s.model:"");
+  $("ver").textContent="SDS100 Monitor "+s.version;
+  const i=s.info||{};
+  if(showScreen){
+    if(s.screen&&s.screen.lines){
+      $("screenText").innerHTML=s.screen.lines.map(l=>{
+        let t="";const r=l.rev||"";
+        if(r.includes("1")){for(let n=0;n<l.text.length;n++){const c=esc(l.text[n]);t+=r[n]==="1"?'<span class="rev">'+c+"</span>":c;}}
+        else t=esc(l.text);
+        return '<div class="'+(l.big?"big":"")+'">'+(t||" ")+"</div>";}).join("");
+      $("led").style.background=s.screen.led||"transparent";
+    }else $("screenText").textContent=s.connected?"Waiting for the scanner's screen…":"Not connected";
+  }else{
+    const rows=[["Channel",i.Channel,1],["Frequency",i.Frequency],["Talkgroup",i.Talkgroup],["Unit ID",i["Unit ID"]],
+      ["System",i.System],["Department",i.Department],["Site",i.Site],["List",i["Favorites List"]],["Mode",i.Mode],
+      ["Modulation",i.Modulation],["Service",i["Service Type"]],["RSSI",i.RSSI],["Hold",i.Hold],["Avoid",i.Avoid],
+      ["Attenuator",i.Attenuator],["Battery",i.Battery],["Started",i["Reception Start"]],["Duration",i.Duration]];
+    $("info").innerHTML=rows.filter(r=>r[1]&&r[1]!=="—").map(r=>'<span class="k">'+r[0]+'</span><span class="v'+(r[2]?" big":"")+'">'+esc(r[1])+"</span>").join("")||'<span class="k">No information yet</span>';
+  }
+  for(const [id,max,val] of [["vol",s.vol_max,i.Volume],["sql",s.sql_max,i.Squelch]]){
+    const el=$(id);el.max=max;
+    if(Date.now()>dragging[id]&&/^\d+$/.test(val||"")){el.value=val;$(id+"Out").textContent=val;}
+  }
+  document.querySelectorAll("[data-c],[data-k]").forEach(b=>b.disabled=!s.connected);
+  $("vol").disabled=$("sql").disabled=!s.connected;
+  if(s.message&&s.message!==draw.lastMsg){draw.lastMsg=s.message;msg(s.message,/^\S+ (Nothing|The scanner isn't)/.test(s.message));}
+  drawQk(s.fqk);drawTags(s.tags||[]);
+  const a=s.audio||{};
+  if(!audio.on)$("listenInfo").textContent=!a.allowed?"Listening on the phone is turned off in the Monitor (Settings → Phone remote).":
+    !a.capture?"The Monitor's PC audio capture is off. Turn it on in the Scanner Control panel to listen here.":
+    (a.streaming?"Plays the SDS200's network audio through the Monitor.":"Plays what the Monitor's PC audio capture hears.");
+}
+
+function drawQk(fqk){
+  const g=$("qkGrid");const sig=JSON.stringify(fqk);if(sig===drawQk.sig)return;drawQk.sig=sig;
+  if(!fqk){g.innerHTML='<p class="note" style="grid-column:1/-1">Press READ FROM SCANNER.</p>';return;}
+  if(!fqk.length){g.innerHTML='<p class="note" style="grid-column:1/-1">No Favorites List has a quick key.</p>';return;}
+  g.innerHTML=fqk.map(q=>'<button class="b '+(q.on?"green":"off")+'" data-q="'+q.key+'">'+q.key+(q.name?"<small>"+esc(q.name)+"</small>":"")+"</button>").join("");
+  g.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>send({do:"fqk_toggle",key:+b.dataset.q}));
+}
+function drawTags(tags){
+  const sel=$("tagPick");const sig=JSON.stringify(tags);if(sig===drawTags.sig)return;drawTags.sig=sig;
+  sel.innerHTML=tags.length?'<option value="">Choose one of '+tags.length+" tagged items…</option>"+tags.map((t,n)=>'<option value="'+n+'">'+esc(t.label)+"</option>").join("")
+    :'<option value="">No number tags in SDS-Manager yet</option>';
+  sel.onchange=()=>{const t=tags[+sel.value];if(!sel.value||!t)return;[0,1,2].forEach(n=>$("t"+n).value=t.tags[n]??"");};
+}
+
+// tabs
+function seg(on,offs,showId,hideIds){$(on).classList.add("on");offs.forEach(o=>$(o).classList.remove("on"));$(showId).classList.remove("hidden");hideIds.forEach(h=>$(h).classList.add("hidden"));}
+$("tabScreen").onclick=()=>{showScreen=true;seg("tabScreen",["tabInfo"],"screen",["info"]);poll();};
+$("tabInfo").onclick=()=>{showScreen=false;seg("tabInfo",["tabScreen"],"info",["screen"]);draw();};
+$("tabKeys").onclick=()=>seg("tabKeys",["tabQk","tabTag"],"pKeys",["pQk","pTag"]);
+$("tabQk").onclick=()=>{seg("tabQk",["tabKeys","tabTag"],"pQk",["pKeys","pTag"]);if(state&&!state.fqk)send({do:"fqk_read"});};
+$("tabTag").onclick=()=>seg("tabTag",["tabKeys","tabQk"],"pTag",["pKeys","pQk"]);
+
+// controls
+document.querySelectorAll("[data-c]").forEach(b=>b.onclick=()=>{
+  const c=b.dataset.c;
+  if(c==="avoid"&&!confirm("Temporarily avoid "+((state&&state.info.Channel)||"this channel")+"?"))return;
+  if(c==="unavoid"&&!confirm("Remove the avoid from "+((state&&state.last_avoided)||"the channel shown")+"?"))return;
+  send({do:"control",action:c});});
+document.querySelectorAll("[data-k]").forEach(b=>b.onclick=()=>send({do:"key",key:b.dataset.k}));
+for(const [id,what] of [["vol","volume"],["sql","squelch"]]){
+  const el=$(id);
+  el.oninput=()=>{dragging[id]=Date.now()+3000;$(id+"Out").textContent=el.value;};
+  el.onchange=()=>{dragging[id]=Date.now()+3000;send({do:what,value:+el.value});};
+}
+$("qkRead").onclick=()=>send({do:"fqk_read"});
+$("tagGo").onclick=()=>{const t=[0,1,2].map(n=>$("t"+n).value===""?null:+$("t"+n).value);
+  if(t.every(v=>v===null)){msg("Enter at least one number tag.",true);return;}send({do:"jnt",tags:t});};
+$("pairGo").onclick=()=>{const k=$("pairKey").value.trim().replace(/^.*#k=/,"");
+  if(!/^[0-9a-f]{32,}$/i.test(k)){$("pairMsg").textContent="That isn't a pairing key.";return;}
+  KEY=k;try{localStorage.setItem("sdsKey",KEY);}catch(e){}$("pair").classList.add("hidden");poll();};
+
+// ---- audio: a fetch() stream of small frames, played with Web Audio ----
+const audio={on:false,ctx:null,gain:null,reader:null,next:0,rate:16000,pend:[],pendN:0,got:0,late:0};
+function playChunk(){
+  const a=audio,n=a.pendN;if(!n)return;
+  const buf=a.ctx.createBuffer(1,n,a.rate),ch=buf.getChannelData(0);let o=0;
+  for(const p of a.pend){ch.set(p,o);o+=p.length;}a.pend=[];a.pendN=0;
+  const now=a.ctx.currentTime;
+  if(a.next<now+0.05)a.next=now+0.25;               // start (or recover) with a quarter second in hand
+  if(a.next-now>1.2){a.late++;a.next=now+0.25;return;} // fell more than a second behind: drop and catch up
+  const src=a.ctx.createBufferSource();src.buffer=buf;src.connect(a.gain);src.start(a.next);a.next+=buf.duration;
+}
+async function startListen(){
+  const a=audio;buzz();
+  try{
+    if(!a.ctx){a.ctx=new (window.AudioContext||window.webkitAudioContext)();a.gain=a.ctx.createGain();a.gain.connect(a.ctx.destination);}
+    await a.ctx.resume();
+    const r=await fetch("/api/audio?rate="+$("quality").value,{headers:{"X-Key":KEY},cache:"no-store"});
+    if(r.status===401){needPair("Pair the phone again.");return;}
+    if(!r.ok){let e="error "+r.status;try{e=(await r.json()).error||e;}catch(x){}throw new Error(e);}
+    a.on=true;a.reader=r.body.getReader();a.next=0;a.got=0;a.late=0;
+    $("listen").textContent="■ STOP";$("listen").classList.replace("green","red");
+    let buf=new Uint8Array(0),started=Date.now();
+    while(a.on){
+      const {value,done}=await a.reader.read();if(done)break;
+      const nb=new Uint8Array(buf.length+value.length);nb.set(buf);nb.set(value,buf.length);buf=nb;
+      let p=0;
+      while(buf.length-p>=8){
+        const dv=new DataView(buf.buffer,buf.byteOffset+p),t=buf[p];
+        if(t===82){a.rate=dv.getFloat32(4,true);p+=8;continue;}           // R
+        if(t===75){p+=8;continue;}                                         // K
+        if(t!==80)throw new Error("unexpected audio data");                // P
+        const len=dv.getUint32(4,true);if(buf.length-p-8<len)break;
+        const pcm=new DataView(buf.buffer,buf.byteOffset+p+8,len),f=new Float32Array(len>>1);
+        for(let n=0;n<f.length;n++)f[n]=pcm.getInt16(n*2,true)/32768;
+        a.pend.push(f);a.pendN+=f.length;a.got+=f.length;p+=8+len;
+        if(a.pendN>=a.rate*0.1)playChunk();
+      }
+      buf=buf.slice(p);
+      const secs=(Date.now()-started)/1000;
+      $("listenInfo").textContent="Listening • "+Math.round(a.rate)+" Hz • delay about "+
+        Math.max(0,(a.next-a.ctx.currentTime)).toFixed(1)+" s"+(a.late?" • caught up "+a.late+"×":"")+
+        (secs>5&&a.got===0?" • no audio arriving (is PC audio capture on?)":"");
+    }
+  }catch(e){if(a.on||!a.reader)msg("Audio: "+e.message,true);}
+  stopListen(false);
+}
+function stopListen(user){
+  const a=audio;a.on=false;
+  if(a.reader){try{a.reader.cancel();}catch(e){}a.reader=null;}
+  a.pend=[];a.pendN=0;
+  if(a.ctx&&user){a.ctx.suspend();}
+  $("listen").textContent="▶ LISTEN";$("listen").classList.replace("red","green");
+  draw();
+}
+$("listen").onclick=()=>audio.on?stopListen(true):startListen();
+$("quality").onchange=()=>{try{localStorage.setItem("sdsRate",$("quality").value);}catch(e){}if(audio.on){stopListen(false);setTimeout(startListen,200);}};
+try{const q=localStorage.getItem("sdsRate");if(q)$("quality").value=q;}catch(e){}
+
+if(!KEY)needPair();
+poll();setInterval(()=>{if(!document.hidden)poll();},500);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});
+</script></body></html>
+"""
 
 
 class MapServer(QObject):
@@ -24669,6 +27142,11 @@ def daily_report_html(data, version=None, manager_link=False):
             continue                           # v1.1.94: a row that only applies sometimes
         out.append(f'<tr><th>{label}</th><td>{value}</td></tr>')
     out.append("</table>")
+    ai = data.get("ai_summary")                    # v1.2.14
+    if ai and ai.get("text"):
+        out.append("<h2>The day in words</h2>" + f"<p>{e(ai['text'])}</p>"
+                   + f'<p class="muted">Written by the AI assistant ({e(ai.get("model", ""))}) from this '
+                   "report's figures and headlines. It can be wrong.</p>")
 
     out.append("<h2>Activity by hour</h2><table>")
     top = max(data["hours"]) or 1
@@ -24864,6 +27342,7 @@ def make_report(monitor, day, manager_link=False, data_only=False):
                              gap=int(s.value("incidents/gap", 10)) * 60,
                              min_calls=int(s.value("incidents/min_calls", 3)), unit_names=monitor.unit_names,
                              health_low=int_or(s.value("analyze/health_low", 50), 50))
+    data["ai_summary"] = day_ai_summary(day)              # v1.2.14
     if data_only:
         return data
     return daily_report_html(data, VERSION, manager_link)
@@ -25399,8 +27878,27 @@ class ReportSaver(QObject):
         self.saved.emit("Daily summary not sent: phone alerts are off (Tools → Settings… → Phone alerts).")
         return False
 
+    def resave_day(self, day):
+        """v1.2.14: a day's saved reports made again (its AI summary came after them)."""
+        paths = [(k, report_path(day, k)) for k in ("pdf", "html") if report_path(day, k).exists()]
+        if not paths:
+            return
+        try:
+            html = make_report(self.monitor, day)
+            for k, p in paths:
+                (save_report_pdf if k == "pdf" else save_report_html)(html, p)
+            self.saved.emit(f"Daily report for {day} saved again with its AI summary.")
+        except Exception as exc:               # never let a report stop the Monitor
+            self.saved.emit(f"Daily report for {day} not saved again: {exc}")
+
     def check(self):
         self.send_phone_summary()
+        try:
+            ai = getattr(self.monitor, "ai", None)          # v1.2.14: a finished day's AI summary
+            if ai is not None:
+                ai.tick()
+        except Exception as exc:
+            self.saved.emit(f"AI summary: {exc}")
         due = self.due()
         periods = self.due_periods() if not due else []
         if not due and not periods:
@@ -25458,7 +27956,7 @@ class DailyReportWindow(QWidget):
         bar.addWidget(refresh)
         bar.addStretch(1)
         for text, slot in (("SAVE PDF…", lambda: self.save("pdf")), ("SAVE HTML…", lambda: self.save("html")),
-                           ("OPEN IN BROWSER", self.open_in_browser)):
+                           ("OPEN IN BROWSER", self.open_in_browser), ("AI SUMMARY", self.ai_summary)):
             b = QPushButton(text)
             b.clicked.connect(slot)
             bar.addWidget(b)
@@ -25529,6 +28027,31 @@ class DailyReportWindow(QWidget):
     def save_settings(self, settings):
         if self.geometry_restored:
             settings.setValue(self.geometry_key, self.saveGeometry())
+
+    def ai_summary(self):
+        """v1.2.14: the AI assistant writes (again) the summary of the day shown."""
+        period = self.period()
+        if not period or period[0] != "day":
+            set_text(self.status, "The AI summary is written for one day: choose Report: Day.")
+            return
+        ai = self.monitor.ai
+        if not ai.enabled():
+            QMessageBox.information(self, "AI summary", "The AI assistant is off. Choose it in "
+                                    "Tools → Settings… → Transcription → AI assistant.")
+            self.monitor.open_settings("ai")
+            return
+        day = period[1]
+        set_text(self.status, f"Asking {ai_model_label(ai.options())} to sum up {day}… (a model on this PC can "
+                              "take a minute or two)")
+
+        def done(text, error):
+            try:
+                set_text(self.status, f"AI summary of {day} written." if text else f"No AI summary: {error}")
+                if text:
+                    self.make()
+            except RuntimeError:                  # the window was closed
+                pass
+        ai.summarize_day(day, done)
 
     def report_kind(self):
         return self.kind.currentData() or "day"
@@ -30075,6 +32598,8 @@ class SettingField:
             w = QLineEdit(str(value))
             if self.placeholder:
                 w.setPlaceholderText(self.placeholder)
+            if self.kind == "password":                   # v1.2.14
+                w.setEchoMode(QLineEdit.EchoMode.Password)
         if self.tip:
             w.setToolTip(self.tip)
         self.widget = w
@@ -30093,6 +32618,26 @@ class SettingField:
         else:
             v = w.text().strip()
         return self.fix(v) if self.fix else v
+
+    def show_value(self, value):
+        """v1.2.7: put a value in the control (an appearance profile loaded while the page is open)."""
+        w = self.widget
+        if w is None:
+            return
+        if self.kind == "bool":
+            w.setChecked(str(value).lower() == "true")
+        elif self.kind == "choice":
+            i = w.findData(value)
+            if i < 0:
+                i = next((n for n in range(w.count()) if str(w.itemData(n)) == str(value)), -1)
+            if i < 0 and value:                   # a font that isn't installed here: keep it listed
+                w.addItem(f"{value} (not installed)", value)
+                i = w.count() - 1
+            w.setCurrentIndex(max(0, i))
+        elif self.kind in ("int", "float"):
+            w.setValue(type(w.value())(value))
+        else:
+            w.setText(str(value))
 
     # -- saving ----------------------------------------------------------------------------------------------
     def save(self, monitor):
@@ -30207,8 +32752,12 @@ SETTINGS_PAGES = [
     ("appearance", "Appearance", None),
     ("info_panel", "Scanner Information panel", "appearance"),
     ("widget", "Plasma widget", "appearance"),
+    ("remote", "Phone remote", None),
     ("audio", "PC audio capture", None),
     ("transcription", "Transcription", None),
+    ("live_transcript", "Live Transcript", "transcription"),
+    ("ai", "AI assistant", "transcription"),
+    ("learning", "Learning", "transcription"),
     ("alerts", "Alerts", None),
     ("sounds", "Alert sounds", "alerts"),
     ("phone", "Phone alerts", "alerts"),
@@ -30467,10 +33016,64 @@ class SettingsWindow(QWidget):
         ])
 
     def page_appearance(self, layout):
+        m = self.monitor
+        page_fields = {}
+        # v1.2.7: saved profiles of everything on this page.
+        box = QGroupBox("PROFILES")
+        row = QHBoxLayout(box)
+        profile_list = QComboBox()
+        profile_list.setMinimumWidth(220)
+        profile_list.setToolTip("Saved appearance profiles; also in View → Appearance Profile")
+
+        def fill(select=None):
+            profile_list.clear()
+            names = sorted(m.appearance_profiles(), key=str.lower)
+            for n in names:
+                profile_list.addItem(n, n)
+            if not names:
+                profile_list.addItem("No saved profiles yet", None)
+            i = profile_list.findData(select or m.settings.value("appearance/current", ""))
+            profile_list.setCurrentIndex(max(0, i))
+            for b in (load, delete):
+                b.setEnabled(bool(names))
+
+        def on_page():
+            return {k: ("true" if v is True else "false" if v is False else str(v or ""))
+                    for k, v in ((k, f.value()) for k, f in page_fields.items())}
+
+        def do_load():
+            name = profile_list.currentData()
+            values = name and m.load_appearance_profile(name)
+            if values:
+                for key, f in page_fields.items():
+                    f.show_value(values[key])
+
+        def do_save():
+            name = m.ask_save_appearance_profile(self, dict(m.appearance_now(), **on_page()))
+            if name:
+                fill(name)
+
+        def do_delete():
+            name = profile_list.currentData()
+            if name and QMessageBox.question(self, "Delete Appearance Profile",
+                                             f"Delete the profile “{name}”?") == QMessageBox.StandardButton.Yes:
+                m.delete_appearance_profile(name)
+                fill()
+        load, save, delete = QPushButton("LOAD"), QPushButton("SAVE AS…"), QPushButton("DELETE")
+        load.setToolTip("Use this profile now (theme, text size, window and fonts)")
+        save.setToolTip("Save what this page shows as a profile")
+        load.clicked.connect(do_load)
+        save.clicked.connect(do_save)
+        delete.clicked.connect(do_delete)
+        row.addWidget(profile_list, 1)
+        for b in (load, save, delete):
+            row.addWidget(b)
+        layout.addWidget(box)
+        fill()
         fields = [
             SettingField("theme/mode", "Mode", "choice", THEME.choice, choices=list(THEME_MODES.items())),
             SettingField("theme/accent", "Accent", "choice", THEME.accent,
-                         choices=[(k, v[0]) for k, v in THEME_ACCENTS.items()], tip="Accents don't apply in Night mode"),
+                         choices=[(k, v[0]) for k, v in THEME_ACCENTS.items()], tip="Accents don't apply in Night or the framed modes"),
             SettingField("theme/size", "Text size", "choice", THEME.size,
                          choices=[(k, v[0]) for k, v in TEXT_SIZES.items()]),
         ]
@@ -30478,7 +33081,39 @@ class SettingsWindow(QWidget):
             f.default = {"theme/mode": THEME.choice, "theme/accent": THEME.accent, "theme/size": THEME.size}[f.key]
             f.live = None
         self.group(layout, "THEME", fields)
-        self.note(layout, "Night mode is all red, for a dark room. System follows KDE's light or dark colour scheme.")
+        self.note(layout, "Night mode is all red, for a dark room. System follows KDE's light or dark colour scheme. "
+                  f"{THEME_MODES['lcars']}, CRT (green or amber), LCD, Neon and Punk have colours of their own and "
+                  "put a frame of their own around the main window, with shortcuts to the Waterfall, Scanner "
+                  "Screen, Analyze and Settings.")
+        scanlines = SettingField("theme/scanlines", "Scanlines in the CRT themes", "bool", "true",
+                                 tip="Faint horizontal lines over the main window, like an old monitor")
+        self.group(layout, "", [scanlines])
+        self.after(lambda changed: "theme/scanlines" in changed and self.monitor.lcars_frame.sync_scanlines())
+        window_fields = [
+            SettingField("window/fullscreen", "Full screen (F11)", "bool", "false",
+                         tip="The main window fills the screen; F11 or View → Full Screen goes back"),
+            SettingField("window/titlebar", "Show the title bar (Ctrl+Shift+T)", "bool", "true",
+                         tip="Without it, drag the menu bar's empty space (or the theme's frame) to move the window"),
+        ]
+        for f in window_fields:                   # what's in use now
+            f.default = "true" if m.window_option(f.key.split("/")[1]) else "false"
+        self.group(layout, "WINDOW", window_fields)
+        # v1.2.6: fonts.
+        font_fields = [
+            SettingField("font/family", "Font", "choice", "", choices=font_choices(),
+                         tip="The font for the whole program; System default uses your desktop's font "
+                             "(KDE: System Settings → Text & Fonts)"),
+            SettingField("font/mono", "Fixed-width font", "choice", "", choices=font_choices(fixed=True),
+                         tip="For the Scanner Screen mirror, the Command Console and the transcription engine log"),
+        ]
+        self.group(layout, "FONTS", font_fields)
+        for f in fields + [scanlines] + window_fields + font_fields:
+            page_fields[f.key] = f
+        self.note(layout, "Sizes follow Text size above. The framed themes keep their own fonts on their frame, menus, "
+                          "tabs and headings.")
+        self.after(lambda changed: ("font/family" in changed or "font/mono" in changed) and m.apply_fonts_now())
+        self.after(lambda changed: ("window/fullscreen" in changed or "window/titlebar" in changed)
+                   and m.apply_window_options())
 
         def after(changed):
             for f in fields:
@@ -30505,6 +33140,126 @@ class SettingsWindow(QWidget):
         self.after(lambda changed: "widget/enabled" in changed and m.widget_server.set_enabled(
             str(m.settings.value("widget/enabled", "true")).lower() == "true"))
         self.button(layout, "HOW TO ADD THE WIDGET…", m.plasma_widget_help)
+
+    def page_remote(self, layout):
+        """v1.2.1: control and listen from a phone's web browser."""
+        m = self.monitor
+        r = m.remote
+        self.note(layout, "Control the scanner and listen to it from your phone. The Monitor serves a page that "
+                          "you open in the phone's web browser (on Android: Chrome, then ⋮ → Add to Home screen, "
+                          "and it opens like an app). It works on this PC's own network, and away from home "
+                          "through a VPN such as Tailscale or WireGuard. The Monitor has to be running.")
+        self.group(layout, "", [
+            SettingField("remote/enabled", "Turn on the phone remote", "bool", "false"),
+            SettingField("remote/audio", "Let phones listen to the PC audio capture", "bool", "true",
+                         tip="Plays what PC AUDIO CAPTURE hears (or the SDS200's network audio). Capture has to "
+                             "be on in the Scanner Control panel."),
+            SettingField("remote/port", "Port", "int", REMOTE_DEFAULT_PORT, lo=1024, hi=65535),
+            SettingField("remote/any_address", "Allow any address, not only this network and VPNs (not advised: "
+                         "a port opened on your router would let the internet try the key)", "bool", "false"),
+        ])
+
+        def after(changed):
+            if changed & {"remote/enabled", "remote/port"}:
+                r.restart() if r.enabled else r.shutdown()
+            if "remote/audio" in changed and not r.audio_allowed:
+                with r.listen_lock:
+                    for listener in r.listeners:
+                        listener.put(None)
+            refresh()
+        self.after(after)
+
+        box = QGroupBox("PAIR A PHONE")
+        grid = QGridLayout(box)
+        status = make_label("")
+        status.setWordWrap(True)
+        grid.addWidget(status, 0, 0, 1, 3)
+        grid.addWidget(make_label("Address"), 1, 0)
+        where = QComboBox()
+        where.setToolTip("Pair once for each address you use: a phone remembers the pairing per address")
+        grid.addWidget(where, 1, 1)
+        again = QPushButton("↻")
+        again.setToolTip("Look for this PC's addresses again (after starting Tailscale, for example)")
+        grid.addWidget(again, 1, 2)
+        qr = make_label("")
+        qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qr.setMinimumSize(260, 260)
+        grid.addWidget(qr, 2, 0, 1, 3)
+        link = make_label("")
+        link.setWordWrap(True)
+        link.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        grid.addWidget(link, 3, 0, 1, 3)
+        copy = QPushButton("COPY LINK")
+        copy.setToolTip("The address with the pairing key, to send to your own phone")
+        newkey = QPushButton("NEW KEY…")
+        newkey.setToolTip("Unpairs every phone; each one has to scan the new QR code")
+        buttons = QHBoxLayout()
+        buttons.addWidget(copy)
+        buttons.addWidget(newkey)
+        buttons.addStretch(1)
+        grid.addLayout(buttons, 4, 0, 1, 3)
+        grid.setColumnStretch(1, 1)
+        layout.addWidget(box)
+        self.note(layout, "1. Tick Turn on the phone remote and press Apply.  2. Put the phone on the same Wi-Fi, "
+                          "or turn Tailscale on on both.  3. Scan the QR code with the phone's camera; it opens in "
+                          "Chrome and the phone is paired.  4. In Chrome, ⋮ → Add to Home screen.  "
+                          "The Tailscale address works at home too, so pairing with it is enough.  "
+                          "If the phone can't reach the page, the PC's firewall may block the port: "
+                          f"sudo ufw allow from 192.168.0.0/16 to any port {r.port()} proto tcp (and the same "
+                          "from 100.64.0.0/10 for Tailscale).")
+
+        def fill_addresses():
+            current = where.currentData()
+            where.blockSignals(True)
+            where.clear()
+            for addr, label in remote_addresses():
+                where.addItem(f"{addr} — {label}", addr)
+            if where.count() == 0:
+                where.addItem("No network address found", None)
+            i = where.findData(current)
+            where.setCurrentIndex(max(0, i))
+            where.blockSignals(False)
+            refresh()
+
+        def url():
+            addr = where.currentData()
+            return remote_url(addr, r.port(), r.key) if addr else ""
+
+        def refresh():
+            try:
+                running = r.running
+            except RuntimeError:
+                return
+            set_text(status, r.status_text() if r.enabled else
+                     "Off. Tick Turn on the phone remote and press Apply, then scan the code below.")
+            u = url()
+            if running and u:
+                try:
+                    qr.setPixmap(QPixmap.fromImage(qr_image(u, scale=6)))
+                except Exception as exc:
+                    set_text(qr, f"(QR code not drawn: {exc})")
+                set_text(link, f"{remote_url(where.currentData(), r.port())}  •  pairing key {r.key}")
+            else:
+                qr.clear()
+                set_text(qr, "The QR code appears here once the phone remote is on.")
+                set_text(link, "")
+            copy.setEnabled(bool(running and u))
+
+        def make_new_key():
+            if QMessageBox.question(self, "New pairing key",
+                                    "Make a new pairing key? Every phone paired now stops working until it "
+                                    "scans the new QR code.") != QMessageBox.StandardButton.Yes:
+                return
+            r.new_key()
+            r.say("A new pairing key was made.")
+            refresh()
+
+        where.currentIndexChanged.connect(lambda *_: refresh())
+        again.clicked.connect(fill_addresses)
+        copy.clicked.connect(lambda: copy_text(url()))
+        newkey.clicked.connect(make_new_key)
+        r.changed.connect(refresh)
+        fill_addresses()
 
     def page_audio(self, layout):
         m = self.monitor
@@ -30535,6 +33290,208 @@ class SettingsWindow(QWidget):
                 box.setChecked(m.transcriber.auto)
                 box.blockSignals(False)
         self.embed(layout, dialog, commit)
+
+    def page_live_transcript(self, layout):
+        """v1.2.12: the Live Transcript panel."""
+        m = self.monitor
+        d = LIVE_TRANSCRIPT_DEFAULTS
+        b = lambda v: "true" if v else "false"
+        self.note(layout, "The latest transcripts in large text, in the theme's style. Like LIVE MONITOR it can sit "
+                          "in the main window or float as its own window, which has no frame and can stay on top "
+                          "of other programs. View → Live Transcript shows and hides it.")
+        self.group(layout, "What it shows", [
+            SettingField("live_transcript/lines", "Transcripts shown", "int", d["lines"], lo=1, hi=12),
+            SettingField("live_transcript/newest", "Newest", "choice", d["newest"],
+                         choices=[("bottom", "At the bottom (like subtitles)"), ("top", "At the top")]),
+            SettingField("live_transcript/size", "Text size", "int", d["size"], lo=60, hi=300, step=10, suffix=" %",
+                         tip="Of the theme's text size"),
+            SettingField("live_transcript/time", "Time of the call", "bool", b(d["time"])),
+            SettingField("live_transcript/channel", "Channel or talkgroup", "bool", b(d["channel"])),
+            SettingField("live_transcript/units", "Unit names", "bool", b(d["units"])),
+            SettingField("live_transcript/codes", "Ten codes decoded (as in the Transcription window)", "bool",
+                         b(d["codes"])),
+            SettingField("live_transcript/silent", "Calls with no speech", "bool", b(d["silent"])),
+            SettingField("live_transcript/clear_after", "Clear the text after", "int", d["clear_after"], lo=0,
+                         hi=3600, step=10, suffix=" s", special="Never",
+                         tip="Seconds without a new transcript before the panel empties"),
+        ])
+        self.group(layout, "As its own window", [
+            SettingField("live_transcript/on_top", "Stay on top of other windows", "bool", b(d["on_top"])),
+            SettingField("live_transcript/click_through", "Let clicks through to the window behind", "bool",
+                         b(d["click_through"]),
+                         tip="It can't then be moved or right-clicked: turn this off in View → Live Transcript"),
+            SettingField("live_transcript/opacity", "Opacity", "int", d["opacity"], lo=30, hi=100, step=5,
+                         suffix=" %"),
+        ])
+        self.group(layout, "Showing and hiding it", [
+            SettingField("live_transcript/shortcut", "Keyboard shortcut in the Monitor", "text", d["shortcut"],
+                         fix=normal_shortcut, placeholder="for example Ctrl+Shift+L; empty for none",
+                         tip="Works while any Monitor window has the focus"),
+        ])
+        self.note(layout, "From anywhere on the desktop: give the command  sds100-monitor --toggle-transcript  a "
+                          "global shortcut (KDE: System Settings → Keyboard → Shortcuts → Add New → Command or "
+                          "Script). It shows or hides the panel in the running Monitor; --show-transcript and "
+                          "--hide-transcript do one each. A macro keypad key can do it too: the action "
+                          "Windows → Show / hide the Live Transcript (Tools → Macro Keypad).")
+        self.button(layout, "COPY THE COMMAND", lambda: QApplication.clipboard().setText(
+            "sds100-monitor --toggle-transcript"))
+        self.button(layout, "SHOW IT NOW", lambda: m.show_live_transcript(True))
+        self.after(m.apply_live_transcript_settings)
+
+    def page_learning(self, layout):
+        """v1.2.16: learning from the corrections you save."""
+        m = self.monitor
+        d = LEARN_DEFAULTS
+        b = lambda v: "true" if v else "false"
+        self.note(layout, "Whisper itself doesn't change, but the Monitor learns from the transcripts you correct "
+                          "(SAVE CORRECTION, a suggested correction you used, or Incidents → Edit Transcript). "
+                          "Nothing is sent anywhere.")
+        self.group(layout, "Word fixes", [
+            SettingField("learning/on", "Learn from the corrections you save", "bool", b(d["on"])),
+            SettingField("learning/auto_after", "Make a fix by itself once you have made it", "int",
+                         d["auto_after"], lo=0, hi=10, suffix=" times", special="Never (only learn)",
+                         tip="Words fixed by themselves are underlined in green in the Transcription window. "
+                             "Change one back and SAVE CORRECTION, and that fix stops."),
+        ])
+        self.group(layout, "Helping Whisper hear it right", [
+            SettingField("learning/prompt", "Give Whisper the words it has learned, for each talkgroup", "bool",
+                         b(d["prompt"]),
+                         tip="The words you corrected to, and the talkgroup's names, go into the short list of "
+                             "words Whisper is told to expect, before your Vocabulary"),
+            SettingField("learning/groups", "Learn the names each talkgroup uses (words Whisper was sure of)",
+                         "bool", b(d["groups"]),
+                         tip=f"Street, place and unit names: capitalised words Whisper was at least "
+                             f"{LEARN_SURE * 100:.0f}% sure of. Given to Whisper once heard {LEARN_GROUP_LEAST} "
+                             f"times."),
+        ])
+        self.button(layout, "WHAT IT HAS LEARNED…", m.open_learned,
+                    tip="Check, turn off or delete word fixes and names, or add a fix yourself")
+        self.group(layout, "Training set", [
+            SettingField("learning/training", "Keep each corrected call's recording and text", "bool",
+                         b(d["training"]),
+                         tip="Copied to ~/SDS100Monitor/training/, so they stay when old recordings are deleted"),
+        ])
+        count, size = training_stats()
+        self.note(layout, f"A collection of recordings with the right words, in the layout Whisper fine-tuning "
+                          f"tools read (audio/ and metadata.csv). Teaching Whisper itself takes a graphics card "
+                          f"and many hours of corrected calls, so it isn't done here; the set is ready if you "
+                          f"want to some day. It has {count} call{'s' if count != 1 else ''} "
+                          f"({format_mb(size / 1048576)}).")
+
+        def open_training():
+            TRAINING_DIR.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(TRAINING_DIR)))
+        self.button(layout, "OPEN THE TRAINING FOLDER", open_training)
+
+    def page_ai(self, layout):
+        """v1.2.14: words the speech engine was unsure of, and the AI assistant (local or cloud)."""
+        m = self.monitor
+        d = AI_DEFAULTS
+        b = lambda v: "true" if v else "false"
+        self.note(layout, "Whisper, the speech engine, says how sure it is of every word. The words it was "
+                          "unsure of can be marked, so you know which to check. This needs no AI model.")
+        self.group(layout, "Words the speech engine was unsure of", [
+            SettingField("ai/unsure", "Mark them in the Transcription window and the Live Transcript", "bool",
+                         b(d["unsure"]),
+                         tip="Underlined in the Transcription window, dimmer in the Live Transcript. Calls "
+                             "transcribed before 1.2.14 have no word confidence: TRANSCRIBE AGAIN gives it."),
+            SettingField("ai/unsure_below", "Unsure when the engine is less sure than", "int", d["unsure_below"],
+                         lo=5, hi=95, step=5, suffix=" %"),
+        ])
+        self.note(layout, "The AI assistant writes a short summary of an incident (Incidents → AI SUMMARY), a "
+                          "summary of each finished day at the top of its daily report, and suggests corrections "
+                          "to a transcript (Transcription → SUGGEST CORRECTION). It never changes a transcript "
+                          "by itself. It is off to begin with.")
+        backend = SettingField("ai/backend", "Assistant", "choice", d["backend"], choices=AI_BACKENDS)
+        self.group(layout, "AI assistant", [
+            backend,
+            SettingField("ai/daily", "Write a summary of each finished day for its report", "bool", b(d["daily"]),
+                         tip="Written after midnight, when no call is waiting to be transcribed. Saved reports "
+                             "are made again with it."),
+            SettingField("ai/timeout", "Wait for an answer up to", "int", d["timeout"], lo=20, hi=1800, step=10,
+                         suffix=" s", tip="A model on a laptop's processor can take a minute or more"),
+        ])
+        url = SettingField("ai/ollama_url", "Ollama address", "text", d["ollama_url"])
+        model = SettingField("ai/ollama_model", "Model", "text", d["ollama_model"],
+                             tip="A small model suits a laptop: llama3.2:3b (about 2 GB). Larger ones are "
+                                 "better and slower.")
+        self.group(layout, "On this PC (Ollama)", [url, model])
+        self.note(layout, f"Ollama runs AI models on this PC; nothing leaves it. To install it, run in a "
+                          f"terminal:  {OLLAMA_INSTALL}   Then press DOWNLOAD MODEL (once; about 2 GB for "
+                          f"llama3.2:3b) and TEST.")
+        self.button(layout, "COPY THE INSTALL COMMAND", lambda: QApplication.clipboard().setText(OLLAMA_INSTALL))
+        status = self.note(layout, "")
+
+        def page_opts():
+            opts = ai_options(m.settings)
+            for f in (backend, url, model, key, claude_model):
+                if f.widget is not None:
+                    opts[f.key.split("/", 1)[1]] = f.value()
+            return opts
+
+        def show(text, ok=True):
+            set_text(status, text)
+            set_css(status, f"color:{'#8fe0a8' if ok else '#ff9e91'};")
+
+        def check_ollama():
+            opts = page_opts()
+            show("Asking Ollama…")
+
+            def done(models, error):
+                if error:
+                    show(f"Ollama: {error}. Is it installed and running?", False)
+                elif ollama_has(models, opts["ollama_model"]):
+                    show(f"Ollama is running and has {opts['ollama_model']}.")
+                else:
+                    show(f"Ollama is running, but {opts['ollama_model']} isn't downloaded yet: press DOWNLOAD "
+                         f"MODEL. It has: {', '.join(models) or 'no models'}.", False)
+            m.ai.ask("models", "", "", "", done, opts=opts)
+
+        def pull():
+            opts = page_opts()
+            show(f"Downloading {opts['ollama_model']}… this can take several minutes; you can close Settings.")
+            m.ai.ask("pull", opts["ollama_model"], "", opts["ollama_model"],
+                     lambda _t, error: show(f"Download: {error}", False) if error
+                     else show(f"{opts['ollama_model']} downloaded. Press TEST."), opts=opts)
+
+        self.button(layout, "CHECK OLLAMA", check_ollama)
+        self.button(layout, "DOWNLOAD MODEL", pull)
+        key = SettingField("ai/claude_key", "API key", "password", d["claude_key"],
+                           placeholder="sk-ant-…  from console.anthropic.com")
+        claude_model = SettingField("ai/claude_model", "Model", "text", d["claude_model"])
+        self.group(layout, "Cloud: Claude (Anthropic)", [key, claude_model])
+        self.note(layout, "The cloud is faster and writes better than a small model on a laptop, but costs a "
+                          "little per request (billed to your Anthropic account) and sends the transcripts it "
+                          "works on to Anthropic. No audio is sent. Laws on sharing what you hear on a scanner "
+                          "differ from place to place.")
+
+        def test():
+            opts = page_opts()
+            if opts["backend"] == "off":
+                show("Choose the assistant first (above).", False)
+                return
+            show(f"Asking {ai_model_label(opts)}… (the first answer from a local model can take a minute)")
+            m.ai.ask("test", "", AI_SYSTEM, "Reply with the single word: ready", lambda text, error: show(
+                f"Answer from {ai_model_label(opts)}: {text[:80]}" if text else f"No answer: {error}", not error),
+                max_tokens=20, opts=opts)
+        self.button(layout, "TEST", test)
+
+        def confirm_cloud(changed):
+            s = m.settings
+            if ai_option(s, "backend") != "claude" or str(s.value("ai/cloud_ok", "false")) == "true":
+                return
+            answer = QMessageBox.question(
+                self, "Send transcripts to the cloud?",
+                "With the Claude assistant, the transcripts it summarizes or corrects (and incident and day "
+                "figures) are sent to Anthropic over the internet. No audio is sent.\n\nUse the cloud "
+                "assistant?")
+            if answer == QMessageBox.StandardButton.Yes:
+                s.setValue("ai/cloud_ok", "true")
+            else:
+                s.setValue("ai/backend", "off")
+                backend.show_value("off")
+        self.after(confirm_cloud)
+        self.after(lambda _changed: m.ai_settings_changed())
 
     def page_alerts(self, layout):
         m = self.monitor
@@ -30769,6 +33726,3189 @@ class SettingsWindow(QWidget):
         self.button(layout, "CHECK NOW…", m.check_for_updates)
 
 
+# ---- LCARS frame (v1.2.2) -------------------------------------------------------------------------------------
+#
+# In the LCARS theme the main window gets a starship-console frame: an elbow and bar across the top with the
+# title, a column of blocks down the left (link status, shortcuts to Waterfall, Scanner Screen, Analyze and
+# Settings, and a clock with the day's count), and an elbow and bar along the bottom. The frame lies behind the
+# docks, in window margins of its own, so nothing in the window is covered or squeezed; dialogs and other windows
+# only take the colours. lcars_frame_layout() does all the measuring (tested without Qt); LcarsFrame draws it.
+
+LCARS_FONTS = ("Antonio", "Oswald", "Bebas Neue", "Roboto Condensed", "Liberation Sans Narrow",
+               "DejaVu Sans Condensed", "Ubuntu Condensed")
+# v1.2.3: fonts for the other framed themes, first installed wins.
+FRAME_FONTS = {"lcars": LCARS_FONTS,
+               "crt": ("VT323", "IBM Plex Mono", "Share Tech Mono", "Terminus", "DejaVu Sans Mono", "Liberation Mono"),
+               "lcd": ("SDS Segment", "DSEG14 Classic", "Share Tech Mono", "IBM Plex Mono", "DejaVu Sans Mono"),
+               "neon": ("Orbitron", "Audiowide", "Michroma", "Exo 2", "Liberation Sans Narrow", "DejaVu Sans Condensed"),
+               "punk": ("Share Tech Mono", "OCR A Extended", "OCR-A", "Orbitron", "DejaVu Sans Mono"),
+               "radar": ("Share Tech Mono", "IBM Plex Mono", "DejaVu Sans Mono"),
+               "field": ("Stardos Stencil", "Allerta Stencil", "Black Ops One", "DejaVu Sans Condensed"),
+               "nixie": ("Nixie One", "Josefin Sans", "DejaVu Sans"),
+               "vintage": ("Playfair Display", "Libre Baskerville", "DejaVu Serif"),
+               "aviation": ("B612", "B612 Mono", "DejaVu Sans Condensed")}
+LCD_DIGIT_FONTS = ("SDS Segment", "DSEG7 Classic", "DSEG7 Classic Mini", "DSEG14 Classic")
+# v1.2.4: fonts that come with the program (fonts/ beside it), registered with Qt the first time a theme needs them.
+BUNDLED_FONTS = ("SDSSegment.ttf",)
+_bundled_loaded = []
+
+
+def ensure_bundled_fonts():
+    """Make the program's own fonts (SDS Segment: an LCD segment font) available to Qt, once."""
+    if _bundled_loaded:
+        return
+    _bundled_loaded.append(True)
+    folder = Path(__file__).resolve().parent / "fonts"
+    for name in BUNDLED_FONTS:
+        if (folder / name).exists():
+            try:
+                QFontDatabase.addApplicationFont(str(folder / name))
+            except Exception:
+                pass
+LCARS_SIDE_BLOCKS = (            # id, label, colour, what it does
+    ("link", "LINK", "orange", "Connection: OFFLINE, ONLINE or RECEIVING"),
+    ("waterfall", "WATERFALL", "periwinkle", "Open the waterfall"),
+    ("screen", "SCREEN", "lilac", "Open the Scanner Screen"),
+    ("analyze", "ANALYZE", "tan", "Open Analyze"),
+    ("settings", "SETTINGS", "peach", "Open Settings"),
+)
+LCARS_DROP_ORDER = ("analyze", "screen", "waterfall", "settings", "link")   # first to go in a short window
+
+
+def _lcars_arc(cx, cy, r, a0, a1, steps=14):
+    """Points on a circle from angle a0 to a1 (degrees, anticlockwise on screen, 0 = right)."""
+    return [(cx + r * math.cos(math.radians(a0 + (a1 - a0) * i / steps)),
+             cy - r * math.sin(math.radians(a0 + (a1 - a0) * i / steps))) for i in range(steps + 1)]
+
+
+def _lcars_rect(x, y, w, h):
+    return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+
+
+def _lcars_cap(x, y, w, h):
+    """A bar end with a round right end."""
+    r = h / 2
+    return [(x, y), (x + w - r, y)] + _lcars_arc(x + w - r, y + r, r, 90, -90) + [(x, y + h)]
+
+
+def lcars_metrics(scale=1.0, style="lcars"):
+    s = scale
+    m = {"edge": 6, "side": round(112 * s), "top_bar": round(26 * s), "bottom_bar": round(18 * s),
+         "top_elbow": round(66 * s), "bottom_elbow": round(50 * s), "inner": round(16 * s),
+         "gap": max(3, round(4 * s)), "block": round(40 * s), "cap": round(34 * s),
+         "label_px": max(9, round(14 * s)), "code_px": max(7, round(10 * s)), "line_px": max(8, round(12 * s)),
+         "title_px": round(28 * s), "space": round(10 * s)}
+    m["outer"] = min(round(42 * s), m["side"], m["top_elbow"])
+    m["outer_bottom"] = min(round(34 * s), m["side"], m["bottom_elbow"])
+    return m
+
+
+def lcars_margins(scale=1.0, style="lcars"):
+    """Window margins (left, top, right, bottom) the frame needs."""
+    m = lcars_metrics(scale, style)
+    return (m["edge"] + m["side"] + m["space"], m["edge"] + m["top_bar"] + round(8 * scale),
+            m["edge"], m["edge"] + m["bottom_bar"] + round(8 * scale))
+
+
+def lcars_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE",
+                       text_width=None, style="lcars"):
+    """Everything the frame draws, in window coordinates.
+
+    Returns {"margins", "shapes": [{"id", "pts", "colour", "label", "code", "rect", "tip"}],
+    "texts": [{"rect", "text", "colour", "px", "align"}], "mask": [(x, y, w, h)]}. Colours are LCARS names.
+    Blocks that don't fit a short window are left out (never squashed); `readout` lines likewise."""
+    m = lcars_metrics(scale, style)
+    text_width = text_width or (lambda text, px: 0.48 * px * len(text))
+    e, sw, g = m["edge"], m["side"], m["gap"]
+    x1, yb = width - e, height - e
+    shapes, texts = [], []
+
+    def shape(pts, colour, id_=None, label="", code="", rect=None, tip="", mask=None):
+        rect = rect or _bbox(pts)
+        shapes.append({"id": id_, "pts": pts, "colour": colour, "label": label, "code": code,
+                       "rect": rect, "tip": tip, "mask": mask or [rect]})
+
+    # Top: elbow, a short lilac bar, a long bar, the title in a black gap, a round end.
+    tb, eh, r, ro = m["top_bar"], m["top_elbow"], m["inner"], m["outer"]
+    xe = min(e + sw + round(120 * scale), x1 - m["cap"] - g)
+    shape([(e, e + eh)] + _lcars_arc(e + ro, e + ro, ro, 180, 90) + [(xe, e), (xe, e + tb)]
+          + _lcars_arc(e + sw + r, e + tb + r, r, 90, 180) + [(e + sw, e + eh)], "orange",
+          mask=[(e, e, sw, eh), (e, e, xe - e, tb), (e + sw, e + tb, r, r)])
+    cap_x = x1 - m["cap"]
+    title_w = text_width(title, m["title_px"]) + 2 * round(8 * scale)
+    title_x = cap_x - g - title_w
+    short = round(70 * scale)
+    x = xe + g
+    if title_x - (x + short + g) >= round(24 * scale):
+        shape(_lcars_rect(x, e, short, tb), "lilac")
+        x += short + g
+    if title_x - x >= round(24 * scale):
+        shape(_lcars_rect(x, e, title_x - g - x, tb), "peach")
+        texts.append({"rect": (title_x, e - round(3 * scale), title_w, tb + round(6 * scale)), "text": title,
+                      "colour": "orange", "px": m["title_px"], "align": "center"})
+    elif cap_x - g - x >= round(12 * scale):
+        shape(_lcars_rect(x, e, cap_x - g - x, tb), "peach")
+    if cap_x > xe + g:
+        shape(_lcars_cap(cap_x, e, m["cap"], tb), "orange")
+
+    # Bottom: elbow, a long bar, a round end.
+    bb, ebh, rb = m["bottom_bar"], m["bottom_elbow"], m["outer_bottom"]
+    xe2 = min(e + sw + round(90 * scale), x1 - m["cap"] - g)
+    shape([(e, yb - ebh)] + _lcars_arc(e + rb, yb - rb, rb, 180, 270) + [(xe2, yb), (xe2, yb - bb)]
+          + _lcars_arc(e + sw + r, yb - bb - r, r, 270, 180) + [(e + sw, yb - ebh)], "lilac",
+          mask=[(e, yb - ebh, sw, ebh), (e, yb - bb, xe2 - e, bb), (e + sw, yb - bb - r, r, r)])
+    if cap_x - g - (xe2 + g) >= round(12 * scale):
+        shape(_lcars_rect(xe2 + g, yb - bb, cap_x - g - xe2 - g, bb), "tan")
+    if cap_x > xe2 + g:
+        shape(_lcars_cap(cap_x, yb - bb, m["cap"], bb), "periwinkle")
+
+    # Left: the blocks between the elbows, then a filler block with the readout lines.
+    top, bottom = e + eh + g, yb - ebh - g
+    blocks = list(LCARS_SIDE_BLOCKS)
+    lines = list(readout)
+    pad = round(5 * scale)
+    line_h = round(m["line_px"] * 1.3)
+
+    def needed():
+        filler = max(round(18 * scale), len(lines) * line_h + 2 * pad)
+        return len(blocks) * (m["block"] + g) + filler
+
+    while needed() > bottom - top and lines:
+        lines.pop()
+    for drop in LCARS_DROP_ORDER:
+        if needed() <= bottom - top:
+            break
+        blocks = [b for b in blocks if b[0] != drop]
+    y = top
+    for n, (id_, label, colour, tip) in enumerate(blocks, 1):
+        if id_ == "link":
+            label = link
+            colour = {"OFFLINE": "red", "RECEIVING": "gold"}.get(link, "orange")
+        shape(_lcars_rect(e, y, sw, m["block"]), colour, id_, label, f"{n:02d}", (e, y, sw, m["block"]), tip)
+        y += m["block"] + g
+    if bottom - y >= round(18 * scale):
+        shape(_lcars_rect(e, y, sw, bottom - y), "blue", "readout", "", "", (e, y, sw, bottom - y))
+        ly = bottom - pad - len(lines) * line_h
+        for line in lines:
+            texts.append({"rect": (e + pad, ly, sw - 2 * pad, line_h), "text": line, "colour": "black",
+                          "px": m["line_px"], "align": "right"})
+            ly += line_h
+
+    mask = [_grow(rect) for s in shapes for rect in s["mask"]]
+    mask += [_grow(t["rect"]) for t in texts if t["colour"] == "orange"]
+    return {"margins": lcars_margins(scale, style), "shapes": shapes, "texts": texts, "mask": mask}
+
+
+def _bbox(pts):
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _grow(rect, by=1):
+    x, y, w, h = rect
+    return (int(x) - by, int(y) - by, int(math.ceil(w)) + 2 * by, int(math.ceil(h)) + 2 * by)
+
+
+# ---- v1.2.4: frames of their own for CRT, LCD and Neon (not LCARS-shaped) ---------------------------------
+# Each layout returns the same structure as lcars_frame_layout(): margins, shapes (id, kind, pts, colour, label,
+# code, rect, tip, mask), texts and mask; the side blocks keep their ids, so clicking works the same everywhere.
+
+def _shape(kind, rect, id_=None, label="", colour="", tip="", pts=None, mask=None, code=""):
+    x, y, w, h = rect
+    return {"id": id_, "kind": kind, "pts": pts or _lcars_rect(x, y, w, h), "colour": colour, "label": label,
+            "code": code, "rect": rect, "tip": tip, "mask": mask if mask is not None else [rect]}
+
+
+def _round_rect(x, y, w, h, r):
+    r = min(r, w / 2, h / 2)
+    return (_lcars_arc(x + w - r, y + r, r, 90, 0) + _lcars_arc(x + w - r, y + h - r, r, 0, -90)
+            + _lcars_arc(x + r, y + h - r, r, 270, 180) + _lcars_arc(x + r, y + r, r, 180, 90))
+
+
+def _chamfer(x, y, w, h, c):
+    return [(x + c, y), (x + w - c, y), (x + w, y + c), (x + w, y + h - c), (x + w - c, y + h), (x + c, y + h),
+            (x, y + h - c), (x, y + c)]
+
+
+def _border_mask(x, y, w, h, t):
+    """Thin strips along a rectangle's edges (the frame's mask for an outline: never the middle)."""
+    return [(x - t, y - t, w + 2 * t, 2 * t), (x - t, y + h - t, w + 2 * t, 2 * t),
+            (x - t, y - t, 2 * t, h + 2 * t), (x + w - t, y - t, 2 * t, h + 2 * t)]
+
+
+def _row_blocks(x0, x1, ids, text_width, px, pad, gap, fmt=lambda label: label):
+    """Shortcut blocks left to right between x0 and x1, leaving out blocks (LCARS_DROP_ORDER) until they fit."""
+    items = [b for b in LCARS_SIDE_BLOCKS if b[0] in ids]
+    for drop in (None,) + LCARS_DROP_ORDER:
+        if drop:
+            items = [b for b in items if b[0] != drop]
+        widths = [text_width(fmt(b[1]), px) + 2 * pad for b in items]
+        if sum(widths) + gap * max(0, len(widths) - 1) <= x1 - x0:
+            break
+    out, x = [], x0
+    for b, w in zip(items, widths):
+        out.append((b, x, w))
+        x += w + gap
+    return out
+
+
+def _fit_readout(readout, width, text_width, px, sep="  "):
+    lines = list(readout)
+    while lines and text_width(sep.join(lines), px) > width:
+        lines.pop()
+    return sep.join(lines)
+
+
+def crt_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "pad": round(8 * s), "top": round(24 * s), "keys": round(26 * s), "px": max(9, round(14 * s)),
+            "title_px": round(18 * s), "radius": round(18 * s), "space": round(8 * s)}
+
+
+def lcd_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "pad": 4, "display": round(46 * s), "keys": round(30 * s), "px": max(9, round(15 * s)),
+            "title_px": round(26 * s), "digit_px": round(22 * s), "space": round(8 * s)}
+
+
+def hud_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "header": round(44 * s), "tile_w": round(86 * s), "tile_h": round(50 * s), "gap": round(6 * s),
+            "ruler": round(26 * s), "circle": round(28 * s), "px": max(8, round(12 * s)), "code_px": max(7, round(9 * s)),
+            "chamfer": round(14 * s), "space": round(8 * s)}
+
+
+def frame_margins(style, scale=1.0):
+    """Window margins (left, top, right, bottom) of a framed theme."""
+    if style == "crt":
+        m = crt_metrics(scale)
+        side = m["edge"] + m["pad"]
+        return (side, side + m["top"] + m["space"], side, side + m["keys"] + m["space"])
+    if style == "lcd":
+        m = lcd_metrics(scale)
+        side = m["edge"] + m["pad"]
+        return (side, side + m["display"] + m["space"], side, side + m["keys"] + m["space"])
+    if style == "neon":
+        m = neon_metrics(scale)
+        side = m["edge"] + m["space"]
+        return (side, m["edge"] + m["banner"] + m["space"], side, m["edge"] + m["grid"] + m["space"])
+    if style == "punk":
+        m = hud_metrics(scale)
+        return (m["edge"] + m["tile_w"] + 2 * m["space"], m["edge"] + m["header"] + m["space"],
+                m["edge"] + m["space"], m["edge"] + m["ruler"] + m["space"])
+    if style in ("radar", "field", "nixie", "vintage", "aviation"):
+        return retro_margins(style, scale)
+    return lcars_margins(scale)
+
+
+def crt_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None):
+    """An old terminal: a rounded screen bezel, a status line across the top (title, [LINK], clock) and a row of
+    [KEYS] along the bottom."""
+    m = crt_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    e, pad, px = m["edge"], m["pad"], m["px"]
+    x0, x1 = e + pad, width - e - pad
+    shapes, texts = [], []
+    bezel = (e, e, width - 2 * e, height - 2 * e)
+    shapes.append(_shape("bezel", bezel, pts=_round_rect(*bezel, m["radius"]), mask=_border_mask(*bezel, 4)))
+    top = e + pad
+    title_text = title + "_"
+    tw = text_width(title_text, m["title_px"]) + 8
+    texts.append({"rect": (x0, top, tw, m["top"]), "text": title_text, "colour": "title", "px": m["title_px"],
+                  "align": "left"})
+    label = f"[{link}]"
+    lw = text_width(label + "M", px) + 14             # v1.2.11: room for the block cursor after it
+    if x0 + tw + 12 + lw <= x1:
+        shapes.append(_shape("box", (x0 + tw + 12, top + 2, lw, m["top"] - 4), "link", link, "link",
+                             LCARS_SIDE_BLOCKS[0][3]))
+        rx = x0 + tw + 24 + lw
+    else:
+        rx = x0 + tw + 12
+    text = _fit_readout(readout, x1 - rx, text_width, px)
+    if text:
+        texts.append({"rect": (rx, top, x1 - rx, m["top"]), "text": text, "colour": "readout", "px": px,
+                      "align": "right"})
+    ly = top + m["top"] + 3
+    shapes.append(_shape("line", (x0, ly, x1 - x0, 1), pts=[(x0, ly), (x1, ly)]))
+    ky = height - e - pad - m["keys"]
+    shapes.append(_shape("line", (x0, ky - 4, x1 - x0, 1), pts=[(x0, ky - 4), (x1, ky - 4)]))
+    for (id_, lab, _c, tip), x, w in _row_blocks(x0, x1, ("waterfall", "screen", "analyze", "settings"), text_width,
+                                                  px, 8, 10, lambda l: f"[{l}]"):
+        shapes.append(_shape("box", (x, ky, w, m["keys"]), id_, lab, "key", tip))
+    mask = [_grow(r) for s in shapes for r in s["mask"]] + [_grow(t["rect"]) for t in texts]
+    return {"margins": frame_margins("crt", scale), "shapes": shapes, "texts": texts, "mask": mask}
+
+
+class TerminalTyper:
+    """v1.2.11: the CRT frame's link types out like 80s terminal output: one character per step, a solid block
+    cursor while typing, then a blinking one. A new state types out again from the start."""
+    STEP_MS = 55                     # one character
+    BLINK_STEPS = 10                 # the cursor is on for 10 steps (550 ms), then off for 10
+
+    def __init__(self):
+        self.text = ""
+        self.shown = 0
+        self.steps = 0
+
+    def set_text(self, text):
+        """Returns True when the text changed (and typing starts again)."""
+        if text == self.text:
+            return False
+        self.text, self.shown, self.steps = text, 0, 0
+        return True
+
+    def typing(self):
+        return self.shown < len(self.text)
+
+    def step(self):
+        """One timer step; returns True when what's drawn changed."""
+        if self.typing():
+            self.shown += 1
+            return True
+        self.steps += 1
+        return self.steps % self.BLINK_STEPS == 0
+
+    def visible(self):
+        return self.text[:self.shown]
+
+    def cursor_on(self):
+        return self.typing() or (self.steps // self.BLINK_STEPS) % 2 == 0
+
+
+def lcd_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None):
+    """A scanner-style device: a dark case, an LCD display strip across the top (title, link LED, clock) and a row
+    of rubber keys along the bottom."""
+    m = lcd_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.64 * px * len(text))
+    e, pad = m["edge"], m["pad"]
+    x0, x1 = e + pad, width - e - pad
+    shapes, texts = [], []
+    display = (x0, e + pad, x1 - x0, m["display"])
+    shapes.append(_shape("display", display, pts=_round_rect(*display, 6)))
+    dx, dy, dw, dh = display
+    tw = text_width(title, m["title_px"]) + 12
+    texts.append({"rect": (dx + 12, dy, tw, dh), "text": title, "colour": "ink", "px": m["title_px"],
+                  "align": "left"})
+    lw = text_width(link, m["px"]) + 30
+    lx = dx + 12 + tw + 14
+    if lx + lw <= dx + dw - 12:
+        shapes.append(_shape("led", (lx, dy + 6, lw, dh - 12), "link", link, "link", LCARS_SIDE_BLOCKS[0][3]))
+        rx = lx + lw + 14
+    else:
+        rx = lx
+    text = _fit_readout(readout, dx + dw - 12 - rx, text_width, m["digit_px"])
+    if text:
+        texts.append({"rect": (rx, dy, dx + dw - 12 - rx, dh), "text": text, "colour": "digits",
+                      "px": m["digit_px"], "align": "right"})
+    ky = height - e - pad - m["keys"]
+    for (id_, lab, _c, tip), x, w in _row_blocks(x0, x1, ("waterfall", "screen", "analyze", "settings"), text_width,
+                                                  m["px"], 16, 10):
+        shapes.append(_shape("key", (x, ky, w, m["keys"]), id_, lab, "key", tip,
+                             pts=_round_rect(x, ky, w, m["keys"], 7)))
+    left, top, right, bottom = frame_margins("lcd", scale)
+    # The case shows all round the window, so the mask is the margin bands (never the window's contents).
+    mask = [(0, 0, width, top), (0, height - bottom, width, bottom), (0, 0, left, height), (width - right, 0, right, height)]
+    return {"margins": (left, top, right, bottom), "shapes": shapes, "texts": texts, "mask": mask}
+
+
+HUD_TILE_COLOURS = {"waterfall": "cyan", "screen": "green", "analyze": "lime", "settings": "blue"}
+
+
+def hud_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None):
+    """A sci-fi HUD: the title in circled letters, the readout top right, a column of square tiles down the left,
+    a chamfered glowing outline round the window's contents and a tick ruler along the bottom."""
+    m = hud_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    e, gap = m["edge"], m["gap"]
+    left, top, right, bottom = frame_margins("punk", scale)
+    shapes, texts = [], []
+    d = m["circle"]
+    letters = [c for c in title]
+    cw = sum(d + 6 if c != " " else d // 2 for c in letters)
+    hy = e + (m["header"] - d) / 2
+    if left + cw <= width * 0.62:
+        shapes.append(_shape("circles", (left, hy, cw, d), label=title))
+        rx = left + cw + 20
+    else:
+        texts.append({"rect": (left, e, text_width(title, m["px"] + 4) + 8, m["header"]), "text": title,
+                      "colour": "title", "px": m["px"] + 4, "align": "left"})
+        rx = left + text_width(title, m["px"] + 4) + 24
+    text = _fit_readout(readout, width - right - rx, text_width, m["px"], "   ")
+    if text:
+        texts.append({"rect": (rx, e, width - right - rx, m["header"]), "text": text, "colour": "readout",
+                      "px": m["px"], "align": "right"})
+    # Tiles down the left, link first; lower ones are left out when the window is short.
+    y0, y1 = top, height - bottom
+    ids = [b for b in LCARS_SIDE_BLOCKS]
+    for drop in (None,) + LCARS_DROP_ORDER:
+        if drop:
+            ids = [b for b in ids if b[0] != drop]
+        if len(ids) * (m["tile_h"] + gap) - gap <= y1 - y0:
+            break
+    y = y0
+    for n, (id_, lab, _c, tip) in enumerate(ids, 1):
+        colour = ({"OFFLINE": "red", "RECEIVING": "cyan"}.get(link, "green") if id_ == "link"
+                  else HUD_TILE_COLOURS.get(id_, "green"))
+        shapes.append(_shape("tile", (e, y, m["tile_w"], m["tile_h"]), id_, link if id_ == "link" else lab, colour,
+                             tip, code=f"{n:02d}"))
+        y += m["tile_h"] + gap
+    box = (left - m["space"] + 2, top - m["space"] + 2, width - right - left + 2 * m["space"] - 4,
+           height - bottom - top + 2 * m["space"] - 4)
+    shapes.append(_shape("chamfer", box, pts=_chamfer(*box, m["chamfer"]), mask=_border_mask(*box, 4)))
+    shapes.append(_shape("ruler", (left, height - e - m["ruler"], width - right - left, m["ruler"])))
+    mask = [_grow(r) for s in shapes for r in s["mask"]] + [_grow(t["rect"]) for t in texts]
+    return {"margins": (left, top, right, bottom), "shapes": shapes, "texts": texts, "mask": mask}
+
+
+def neon_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "banner": round(42 * s), "grid": round(44 * s), "pill": round(26 * s), "px": max(9, round(13 * s)),
+            "title_px": round(22 * s), "radius": round(12 * s), "space": round(10 * s)}
+
+
+NEON_PILL_COLOURS = {"waterfall": "cyan", "screen": "purple", "analyze": "yellow", "settings": "orange"}
+
+
+def neon_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None):
+    """80s synthwave: a rounded sunset banner across the top (title, link pill, clock), a glowing pink outline round
+    the window's contents, and a perspective-grid strip along the bottom holding neon pill buttons."""
+    m = neon_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.62 * px * len(text))
+    e = m["edge"]
+    left, top, right, bottom = frame_margins("neon", scale)
+    shapes, texts = [], []
+    banner = (e, e, width - 2 * e, m["banner"])
+    shapes.append(_shape("sunset", banner, pts=_round_rect(*banner, m["radius"])))
+    bx, by, bw, bh = banner
+    tw = text_width(title, m["title_px"]) + 10
+    texts.append({"rect": (bx + 16, by, tw, bh), "text": title, "colour": "title", "px": m["title_px"], "align": "left"})
+    lw = text_width(link, m["px"]) + 28
+    lx = bx + 16 + tw + 14
+    ly = by + (bh - m["pill"]) / 2
+    if lx + lw <= bx + bw - 16:
+        colour = {"OFFLINE": "red", "RECEIVING": "yellow"}.get(link, "cyan")
+        shapes.append(_shape("pill", (lx, ly, lw, m["pill"]), "link", link, colour, LCARS_SIDE_BLOCKS[0][3],
+                             pts=_round_rect(lx, ly, lw, m["pill"], m["pill"] / 2)))
+        rx = lx + lw + 16
+    else:
+        rx = lx
+    text = _fit_readout(readout, bx + bw - 16 - rx, text_width, m["px"], "   ")
+    if text:
+        texts.append({"rect": (rx, by, bx + bw - 16 - rx, bh), "text": text, "colour": "readout", "px": m["px"],
+                      "align": "right"})
+    box = (left - 4, top - 4, width - left - right + 8, height - top - bottom + 8)
+    shapes.append(_shape("glowbox", box, pts=_round_rect(*box, m["radius"]), mask=_border_mask(*box, 5)))
+    grid = (e, height - e - m["grid"], width - 2 * e, m["grid"])
+    shapes.append(_shape("grid", grid, pts=_round_rect(*grid, m["radius"])))
+    gx, gy, gw, gh = grid
+    py = gy + (gh - m["pill"]) / 2
+    for (id_, lab, _c, tip), x, w in _row_blocks(gx + 14, gx + gw - 14, ("waterfall", "screen", "analyze", "settings"),
+                                                  text_width, m["px"], 16, 12):
+        shapes.append(_shape("pill", (x, py, w, m["pill"]), id_, lab, NEON_PILL_COLOURS[id_], tip,
+                             pts=_round_rect(x, py, w, m["pill"], m["pill"] / 2)))
+    mask = [_grow(r) for s in shapes for r in s["mask"]] + [_grow(t["rect"]) for t in texts]
+    return {"margins": (left, top, right, bottom), "shapes": shapes, "texts": texts, "mask": mask}
+
+
+# ---- v1.2.8: Radar, Field radio, Nixie, Vintage receiver, Glass cockpit frames ----------------------------
+SHORTCUT_IDS = ("waterfall", "screen", "analyze", "settings")
+
+
+def _column_blocks(ids, y0, y1, h, gap):
+    """Shortcut blocks top to bottom between y0 and y1, leaving out blocks (LCARS_DROP_ORDER) until they fit."""
+    items = [b for b in LCARS_SIDE_BLOCKS if b[0] in ids]
+    for drop in (None,) + LCARS_DROP_ORDER:
+        if drop:
+            items = [b for b in items if b[0] != drop]
+        if len(items) * (h + gap) - gap <= y1 - y0:
+            break
+    return [(b, y0 + n * (h + gap)) for n, b in enumerate(items)]
+
+
+def radar_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "col": round(150 * s), "header": round(30 * s), "button": round(30 * s), "gap": round(6 * s),
+            "px": max(9, round(13 * s)), "title_px": round(18 * s), "space": round(8 * s)}
+
+
+def field_metrics(scale=1.0):
+    s = scale
+    return {"top": round(56 * s), "bottom": round(52 * s), "side": round(18 * s), "px": max(9, round(13 * s)),
+            "title_px": round(22 * s), "lamp": round(16 * s), "toggle": round(22 * s), "screw": round(10 * s)}
+
+
+def nixie_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "top": round(66 * s), "bottom": round(42 * s), "tube_w": round(30 * s), "tube_h": round(50 * s),
+            "px": max(9, round(13 * s)), "title_px": round(16 * s), "bulb": round(16 * s), "space": round(8 * s)}
+
+
+def vintage_metrics(scale=1.0):
+    s = scale
+    return {"side": round(22 * s), "top": round(56 * s), "bottom": round(76 * s), "px": max(9, round(12 * s)),
+            "title_px": round(22 * s), "knob": round(34 * s), "dial_min": round(180 * s), "space": round(8 * s)}
+
+
+def aviation_metrics(scale=1.0):
+    s = scale
+    return {"edge": 6, "top": round(30 * s), "bottom": round(44 * s), "tape": round(64 * s), "px": max(9, round(13 * s)),
+            "title_px": round(16 * s), "space": round(6 * s)}
+
+
+def retro_margins(style, scale=1.0):
+    if style == "radar":
+        m = radar_metrics(scale)
+        return (m["edge"] + m["col"] + m["space"], m["edge"] + m["header"] + m["space"],
+                m["edge"] + m["space"], m["edge"] + m["space"])
+    if style == "field":
+        m = field_metrics(scale)
+        return (m["side"], m["top"], m["side"], m["bottom"])
+    if style == "nixie":
+        m = nixie_metrics(scale)
+        return (m["edge"] + m["space"], m["edge"] + m["top"] + m["space"], m["edge"] + m["space"],
+                m["edge"] + m["bottom"] + m["space"])
+    if style == "vintage":
+        m = vintage_metrics(scale)
+        return (m["side"], m["top"], m["side"], m["bottom"])
+    m = aviation_metrics(scale)
+    return (m["edge"] + m["tape"] + m["space"], m["edge"] + m["top"] + m["space"], m["edge"] + m["space"],
+            m["edge"] + m["bottom"] + m["space"])
+
+
+def _bands(width, height, margins):
+    left, top, right, bottom = margins
+    return [(0, 0, width, top), (0, height - bottom, width, bottom), (0, 0, left, height),
+            (width - right, 0, right, height)]
+
+
+def _done(style, scale, shapes, texts, mask=None):
+    mask = mask if mask is not None else [_grow(r) for s in shapes for r in s["mask"]] + [_grow(t["rect"]) for t in texts]
+    return {"margins": retro_margins(style, scale), "shapes": shapes, "texts": texts, "mask": mask}
+
+
+def radar_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None,
+                       values=None):
+    """A radar console: a round scope with a sweep at the top left, the link and shortcuts as buttons under it, the
+    title and readout across the top, and a thin outline with corner marks round the window's contents."""
+    m = radar_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    e = m["edge"]
+    left, top, right, bottom = retro_margins("radar", scale)
+    shapes, texts = [], []
+    d = min(m["col"], max(0, height - 2 * e - 2 * (m["button"] + m["gap"])))
+    if d >= round(60 * scale):
+        shapes.append(_shape("scope", (e, e, m["col"], d)))
+        y0 = e + d + m["gap"]
+    else:
+        y0 = e
+    tw = text_width(title, m["title_px"]) + 10
+    texts.append({"rect": (left, e, tw, m["header"]), "text": title, "colour": "title", "px": m["title_px"],
+                  "align": "left"})
+    text = _fit_readout(readout, width - right - left - tw - 16, text_width, m["px"], "   ")
+    if text:
+        texts.append({"rect": (left + tw + 16, e, width - right - left - tw - 16, m["header"]), "text": text,
+                      "colour": "readout", "px": m["px"], "align": "right"})
+    ids = ("link",) + SHORTCUT_IDS
+    for (id_, lab, _c, tip), y in _column_blocks(ids, y0, height - e, m["button"], m["gap"]):
+        label = link if id_ == "link" else lab
+        colour = {"OFFLINE": "red", "RECEIVING": "amber"}.get(link, "green") if id_ == "link" else "green"
+        shapes.append(_shape("button", (e, y, m["col"], m["button"]), id_, label, colour, tip,
+                             pts=_round_rect(e, y, m["col"], m["button"], 4)))
+    box = (left - 4, top - 4, width - left - right + 8, height - top - bottom + 8)
+    shapes.append(_shape("outline", box, mask=_border_mask(*box, 4)))
+    return _done("radar", scale, shapes, texts)
+
+
+def field_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None,
+                       values=None):
+    """A military field radio: an olive metal case with screws in the corners, a stencilled title, a link lamp and
+    an amber readout window along the top, and toggle switches along the bottom."""
+    m = field_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    margins = retro_margins("field", scale)
+    left, top, right, bottom = margins
+    shapes = [_shape("plate", (0, 0, width, height), mask=[])]
+    sc = m["screw"]
+    for x, y in ((sc / 2 + 2, sc / 2 + 2), (width - sc * 1.5 - 2, sc / 2 + 2), (sc / 2 + 2, height - sc * 1.5 - 2),
+                 (width - sc * 1.5 - 2, height - sc * 1.5 - 2)):
+        shapes.append(_shape("screw", (x, y, sc, sc), mask=[]))
+    texts = []
+    x = left + sc
+    tw = text_width(title, m["title_px"]) + 10
+    texts.append({"rect": (x, 0, tw, top), "text": title, "colour": "title", "px": m["title_px"], "align": "left"})
+    x += tw + 18
+    lw = m["lamp"] + 10 + text_width(link, m["px"]) + 6
+    if x + lw <= width - right - sc:
+        shapes.append(_shape("lamp", (x, (top - m["lamp"] - 12) / 2, lw, m["lamp"] + 12), "link", link,
+                             {"OFFLINE": "lamp_red", "RECEIVING": "amber"}.get(link, "lamp_green"),
+                             LCARS_SIDE_BLOCKS[0][3], mask=[]))
+        x += lw + 18
+    wx, wy, wh = x, round(10 * scale), top - round(20 * scale)
+    ww = width - right - sc - wx
+    text = _fit_readout(readout, ww - 20, text_width, m["px"] + 2, "  ")
+    if ww >= round(60 * scale):
+        shapes.append(_shape("window", (wx, wy, ww, wh), mask=[]))
+        if text:
+            texts.append({"rect": (wx + 10, wy, ww - 20, wh), "text": text, "colour": "amber", "px": m["px"] + 2,
+                          "align": "right"})
+    ky = height - bottom + (bottom - m["toggle"] - 10) / 2
+    pad = (m["toggle"] + 18) / 2
+    for (id_, lab, _c, tip), bx, bw in _row_blocks(left + sc, width - right - sc, SHORTCUT_IDS, text_width, m["px"],
+                                                    pad, 16):
+        shapes.append(_shape("toggle", (bx, ky, bw, m["toggle"] + 10), id_, lab, "khaki", tip, mask=[]))
+    return _done("field", scale, shapes, texts, _bands(width, height, margins))
+
+
+def nixie_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE", text_width=None,
+                       values=None):
+    """Nixie tubes: a dark base across the top with the clock in glowing tubes, the title, a neon link bulb and the
+    rest of the readout; a second base along the bottom with the shortcuts as glass capsules."""
+    m = nixie_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    e, sp = m["edge"], m["space"]
+    left, top, right, bottom = retro_margins("nixie", scale)
+    shapes, texts = [], []
+    base = (e, e, width - 2 * e, m["top"])
+    shapes.append(_shape("base", base, pts=_round_rect(*base, 8)))
+    x = e + 12
+    tw = text_width(title, m["title_px"]) + 8
+    texts.append({"rect": (x, e, tw, m["top"]), "text": title, "colour": "title", "px": m["title_px"],
+                  "align": "left"})
+    x += tw + 14
+    bw = m["bulb"] + 10 + text_width(link, m["px"]) + 4
+    if x + bw <= width - e - 12:
+        shapes.append(_shape("bulb", (x, e + (m["top"] - m["bulb"] - 10) / 2, bw, m["bulb"] + 10), "link", link,
+                             {"OFFLINE": "red"}.get(link, "orange"), LCARS_SIDE_BLOCKS[0][3]))
+        x += bw + 14
+    clock = readout[0] if readout else ""
+    rest = list(readout[1:])
+    tube_space = len(clock) * (m["tube_w"] + 4)
+    right_x = width - e - 12
+    ty = e + (m["top"] - m["tube_h"]) / 2
+    if clock and right_x - tube_space >= x:
+        tx = right_x - tube_space
+        for ch in clock:
+            shapes.append(_shape("tube", (tx, ty, m["tube_w"], m["tube_h"]), label=ch,
+                                 pts=_round_rect(tx, ty, m["tube_w"], m["tube_h"], m["tube_w"] / 2)))
+            tx += m["tube_w"] + 4
+        right_x -= tube_space + 14
+    else:
+        rest = list(readout)
+    text = _fit_readout(rest, right_x - x, text_width, m["px"], "   ")
+    if text:
+        texts.append({"rect": (x, e, right_x - x, m["top"]), "text": text, "colour": "readout", "px": m["px"],
+                      "align": "right"})
+    bot = (e, height - e - m["bottom"], width - 2 * e, m["bottom"])
+    shapes.append(_shape("base", bot, pts=_round_rect(*bot, 8)))
+    ch = m["bottom"] - 14
+    for (id_, lab, _c, tip), cx, cw in _row_blocks(e + 12, width - e - 12, SHORTCUT_IDS, text_width, m["px"], 16, 12):
+        cy = bot[1] + 7
+        shapes.append(_shape("capsule", (cx, cy, cw, ch), id_, lab, "orange", tip,
+                             pts=_round_rect(cx, cy, cw, ch, ch / 2)))
+    return _done("nixie", scale, shapes, texts)
+
+
+DIAL_MHZ = (25.0, 1300.0)
+
+
+def dial_position(mhz, x0, x1):
+    """Where a frequency sits on the vintage slide-rule dial (log scale, 25–1300 MHz); None off the dial."""
+    lo, hi = DIAL_MHZ
+    if not isinstance(mhz, (int, float)) or not lo <= mhz <= hi:
+        return None
+    return x0 + (x1 - x0) * math.log(mhz / lo) / math.log(hi / lo)
+
+
+def vintage_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE",
+                         text_width=None, values=None):
+    """A vintage receiver: a walnut case, a brass nameplate with the title, a pilot lamp, the readout on the wood,
+    a slide-rule dial whose red needle follows the frequency, and brass knobs for the shortcuts."""
+    m = vintage_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    margins = retro_margins("vintage", scale)
+    left, top, right, bottom = margins
+    shapes = [_shape("wood", (0, 0, width, height), mask=[])]
+    texts = []
+    tw = text_width(title, m["title_px"]) + 48
+    ph = top - round(18 * scale)
+    plate_x = (width - tw) / 2
+    lw = 22 + text_width(link, m["px"])
+    if plate_x > left + lw + 20:
+        shapes.append(_shape("pilot", (left, (top - 24) / 2, lw, 24), "link", link,
+                             {"OFFLINE": "needle"}.get(link, "pilot"), LCARS_SIDE_BLOCKS[0][3], mask=[]))
+    else:
+        plate_x = left
+    if plate_x + tw <= width - right:
+        shapes.append(_shape("nameplate", (plate_x, (top - ph) / 2, tw, ph), label=title, mask=[],
+                             pts=_round_rect(plate_x, (top - ph) / 2, tw, ph, 6)))
+        rx = plate_x + tw + 20
+    else:
+        rx = left
+    text = _fit_readout(readout, width - right - rx, text_width, m["px"], "   ")
+    if text:
+        texts.append({"rect": (rx, 0, width - right - rx, top), "text": text, "colour": "readout", "px": m["px"],
+                      "align": "right"})
+    by = height - bottom + round(10 * scale)
+    bh = bottom - round(20 * scale)
+    knob_w = [max(m["knob"] + 12, text_width(b[1], m["px"] - 2) + 10) for b in LCARS_SIDE_BLOCKS if b[0] in SHORTCUT_IDS]
+    items = [b for b in LCARS_SIDE_BLOCKS if b[0] in SHORTCUT_IDS]
+    widths = dict(zip([b[0] for b in items], knob_w))
+    for drop in (None,) + LCARS_DROP_ORDER:
+        if drop:
+            items = [b for b in items if b[0] != drop]
+        if width - left - right - sum(widths[b[0]] + 10 for b in items) >= m["dial_min"]:
+            break
+    kx = width - right - sum(widths[b[0]] + 10 for b in items) + 10
+    dial = (left, by, kx - 14 - left, bh)
+    freq = (values or {}).get("freq")
+    shapes.append(_shape("dial", dial, label="", mask=[], pts=_round_rect(*dial, 6)))
+    shapes[-1]["value"] = freq
+    for id_, lab, _c, tip in items:
+        w = widths[id_]
+        shapes.append(_shape("knob", (kx, by, w, bh), id_, lab, "brass", tip, mask=[]))
+        kx += w + 10
+    return _done("vintage", scale, shapes, texts, _bands(width, height, margins))
+
+
+def aviation_frame_layout(width, height, scale=1.0, title="SDS100 MONITOR", readout=(), link="OFFLINE",
+                          text_width=None, values=None):
+    """A glass cockpit: a dark bezel, an annunciator strip across the top (title, boxed link annunciator, readout),
+    a signal-strength tape down the left and softkeys along the bottom."""
+    m = aviation_metrics(scale)
+    text_width = text_width or (lambda text, px: 0.6 * px * len(text))
+    e = m["edge"]
+    margins = retro_margins("aviation", scale)
+    left, top, right, bottom = margins
+    shapes = [_shape("bezel", (0, 0, width, height), mask=[])]
+    texts = []
+    tw = text_width(title, m["title_px"]) + 10
+    texts.append({"rect": (left, e, tw, m["top"]), "text": title, "colour": "title", "px": m["title_px"],
+                  "align": "left"})
+    x = left + tw + 14
+    label = f"LINK {link}"
+    aw = text_width(label, m["px"]) + 16
+    if x + aw <= width - right:
+        shapes.append(_shape("annunciator", (x, e + 4, aw, m["top"] - 8), "link", label,
+                             {"OFFLINE": "red", "RECEIVING": "green"}.get(link, "cyan"), LCARS_SIDE_BLOCKS[0][3],
+                             mask=[]))
+        x += aw + 14
+    text = _fit_readout(readout, width - right - x, text_width, m["px"], "   ")
+    if text:
+        texts.append({"rect": (x, e, width - right - x, m["top"]), "text": text, "colour": "readout", "px": m["px"],
+                      "align": "right"})
+    tape = (e, top, m["tape"], height - top - bottom)
+    shapes.append(_shape("tape", tape, mask=[]))
+    shapes[-1]["value"] = (values or {}).get("rssi")
+    ky = height - e - m["bottom"] + 6
+    for (id_, lab, _c, tip), bx, bw in _row_blocks(left, width - right, SHORTCUT_IDS, text_width, m["px"], 14, 8):
+        shapes.append(_shape("softkey", (bx, ky, bw, m["bottom"] - 10), id_, lab, "cyan", tip, mask=[]))
+    return _done("aviation", scale, shapes, texts, _bands(width, height, margins))
+
+
+RETRO_LAYOUTS = {"radar": radar_frame_layout, "field": field_frame_layout, "nixie": nixie_frame_layout,
+                 "vintage": vintage_frame_layout, "aviation": aviation_frame_layout}
+RETRO_METRICS = {"radar": radar_metrics, "field": field_metrics, "nixie": nixie_metrics, "vintage": vintage_metrics,
+                 "aviation": aviation_metrics}
+
+
+def frame_layout(style, width, height, scale=1.0, values=None, **kw):
+    if style in RETRO_LAYOUTS:
+        return RETRO_LAYOUTS[style](width, height, scale, values=values, **kw)
+    return {"crt": crt_frame_layout, "lcd": lcd_frame_layout, "neon": neon_frame_layout,
+            "punk": hud_frame_layout}.get(
+        style, lcars_frame_layout)(width, height, scale, **kw)
+
+
+def lcars_font_family(style="lcars"):
+    """The first of the style's fonts that is installed (LCARS: Antonio looks most like the real thing), or None."""
+    ensure_bundled_fonts()
+    try:
+        installed = set(QFontDatabase.families())
+    except Exception:
+        return None
+    for name in FRAME_FONTS.get(style, LCARS_FONTS):
+        if name in installed:
+            return name
+    return None
+
+
+def lcd_digit_family():
+    ensure_bundled_fonts()
+    try:
+        installed = set(QFontDatabase.families())
+    except Exception:
+        return None
+    return next((n for n in LCD_DIGIT_FONTS if n in installed), None)
+
+
+def lcars_main_css(family, style="lcars", mode="lcars"):
+    """Extra rules for the main window in a framed theme: its font on tabs, menus and headings (LCARS also
+    on buttons, its font being narrow), and the menu bar in the theme's colours."""
+    font = f"font-family:'{family}';" if family else ""
+    targets = ("QPushButton, " if style in ("lcars", "lcd") else "") + \
+        "QTabBar::tab, QMenuBar, QGroupBox::title, QHeaderView::section, QDockWidget::title"
+    if style == "lcd":                       # v1.2.4: segment digits on the status line and Scanner Information too
+        targets += ", QLabel#status, QLabel#value, ResponsiveInfo QLabel"
+    if style == "crt":
+        c = CRT_PALETTES[mode]
+        bar, ink, sel_bg, sel_ink, status, radius = c["black"], c["bright"], c["bright"], c["black"], c["mid"], 0
+    elif style == "lcd":
+        bar, ink, sel_bg, sel_ink, status, radius = LCD["case"], LCD["light"], LCD["light"], LCD["ink"], LCD["ink"], 3
+    elif style == "neon":
+        bar, ink, sel_bg, sel_ink, status, radius = NEON["bg"], NEON["cyan"], NEON["pink"], NEON["bg"], NEON["cyan"], 8
+    elif style == "punk":
+        bar, ink, sel_bg, sel_ink, status, radius = PUNK["bg"], PUNK["green"], PUNK["green"], PUNK["dark"], PUNK["cyan"], 2
+    elif style == "radar":
+        bar, ink, sel_bg, sel_ink, status, radius = RADAR["bg"], RADAR["green"], RADAR["green"], RADAR["dark"], RADAR["cyan"], 4
+    elif style == "field":
+        f = field_palette(mode)
+        bar, ink, sel_bg, sel_ink, status, radius = f["edge"], f["khaki"], f["amber"], f["black"], f["khaki"], 3
+    elif style == "nixie":
+        bar, ink, sel_bg, sel_ink, status, radius = NIXIE["bg"], NIXIE["orange"], NIXIE["orange"], NIXIE["dark"], NIXIE["orange"], 10
+    elif style == "vintage":
+        bar, ink, sel_bg, sel_ink, status, radius = (VINTAGE["wood_dark"], VINTAGE["cream"], VINTAGE["brass"],
+                                                     VINTAGE["ink"], VINTAGE["ink"], 4)
+    elif style == "aviation":
+        bar, ink, sel_bg, sel_ink, status, radius = (AVIATION["black"], AVIATION["white"], AVIATION["cyan"],
+                                                     AVIATION["black"], AVIATION["cyan"], 2)
+    else:
+        bar, ink, sel_bg, sel_ink, status, radius = (LCARS["black"], LCARS["orange"], LCARS["orange"], LCARS["black"],
+                                                     LCARS["peach"], 9)
+    return f"""
+        {targets} {{
+            {font} }}
+        QMenuBar {{ background:{bar}; color:{ink}; font-weight:700; }}
+        QMenuBar::item:selected {{ background:{sel_bg}; color:{sel_ink}; border-radius:{radius}px; }}
+        QStatusBar {{ color:{status}; }}
+    """
+
+
+class ScanlineOverlay(QWidget):
+    """v1.2.3: faint CRT scanlines over the whole main window. Lets every click through."""
+
+    def __init__(self, monitor):
+        super().__init__(monitor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        r = event.rect()
+        line = QColor(0, 0, 0, 72)
+        y = r.top() - r.top() % 3
+        while y <= r.bottom():
+            p.fillRect(r.left(), y, r.width(), 1, line)
+            y += 3
+        p.end()
+
+
+def scanlines_wanted(settings):
+    try:
+        value = settings.value("theme/scanlines", "true")
+    except Exception:
+        return True
+    if isinstance(value, bool):
+        return value
+    return not isinstance(value, str) or value.lower() == "true"
+
+
+class LcarsFrame(QWidget):
+    """The frame of the framed themes (v1.2.2 LCARS; v1.2.3 also CRT, LCD and Neon): same layout, drawn in
+    each theme's style."""
+
+    def __init__(self, monitor):
+        super().__init__(monitor)
+        self.monitor = monitor
+        self.data = None
+        self.hover = self.pressed = None
+        self.family = self.digits = None
+        self.look = "lcars"
+        self.was_active = False
+        self.scanlines = None
+        self.scanlines_shown = False
+        self.setMouseTracking(True)
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self.tick)
+        self.sweep = 0.0
+        self.sweep_timer = QTimer(self)                # v1.2.8: the radar scope's sweep, only in Radar
+        self.sweep_timer.setInterval(80)
+        self.sweep_timer.timeout.connect(self.sweep_tick)
+        self.typer = TerminalTyper()                   # v1.2.11: the CRT link types out with a block cursor
+        self.type_timer = QTimer(self)
+        self.type_timer.setInterval(TerminalTyper.STEP_MS)
+        self.type_timer.timeout.connect(self.type_tick)
+        self.hide()
+
+    def lcars_font(self, px, bold=True, family=None):
+        family = family or self.family
+        f = QFont(family) if family else QFont()
+        if not family:
+            if self.look == "lcars":
+                f.setStretch(75)                   # QFont.Stretch.Condensed
+            elif self.look in ("crt", "lcd", "radar"):
+                f = mono_font()
+            elif self.look == "vintage":
+                f = QFont("Serif")
+        f.setPixelSize(max(6, int(px)))
+        f.setBold(bold)
+        return f
+
+    def text_width(self, text, px):
+        return QFontMetricsF(self.lcars_font(px)).horizontalAdvance(text)
+
+    def link_state(self):
+        m = self.monitor
+        if not getattr(m, "connected", False):
+            return "OFFLINE"
+        status = getattr(m, "status", None)
+        try:
+            if status is not None and "RECEIVING" in status.text():
+                return "RECEIVING"
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        return "ONLINE"
+
+    def readout(self):
+        now = datetime.now()
+        lines = [now.strftime("%H:%M:%S"), "UTC " + time.strftime("%H:%M", time.gmtime()), now.strftime("%y.%j")]
+        count = getattr(self.monitor, "total_receptions", None)
+        if isinstance(count, int):
+            lines.append(f"RX {count}")
+        return lines
+
+    def relayout(self):
+        self.data = frame_layout(self.look, self.width(), self.height(), THEME.scale, readout=self.readout(),
+                                 link=self.link_state(), text_width=self.text_width, values=self.frame_values())
+        region = QRegion()
+        for x, y, w, h in self.data["mask"]:
+            region = region.united(QRegion(QRect(x, y, w, h)))
+        self.setMask(region)
+        self.update()
+
+    def sync(self):
+        """Show or hide the frame for the current theme (called after every theme change)."""
+        m = self.monitor
+        style = frame_style(THEME.mode)
+        if style:
+            self.look = style
+            self.family = lcars_font_family(style)
+            self.digits = lcd_digit_family() if style == "lcd" else None
+            m.setContentsMargins(*frame_margins(style, THEME.scale))
+            m.setStyleSheet(th(m.property("themeCss") or "") + lcars_main_css(self.family, style, THEME.mode))
+            self.setGeometry(0, 0, m.width(), m.height())
+            self.relayout()
+            self.lower()
+            self.show()
+            self.timer.start()
+            if style == "radar":
+                self.sweep_timer.start()
+            else:
+                self.sweep_timer.stop()
+            if style == "crt":
+                self.typer.set_text("")                # type the link out afresh
+                self.typer.set_text(f"[{self.link_state()}]")
+                self.type_timer.start()
+            else:
+                self.type_timer.stop()
+            self.was_active = True
+        elif self.was_active:
+            m.setContentsMargins(0, 0, 0, 0)
+            self.hide()
+            self.timer.stop()
+            self.sweep_timer.stop()
+            self.type_timer.stop()
+            self.was_active = False
+        self.sync_scanlines()
+        dock = getattr(m, "live_transcript", None)          # v1.2.12: the Live Transcript in the same style
+        if dock is not None:
+            dock.restyle()
+
+    def sync_scanlines(self):
+        """v1.2.3: scanlines over the main window in the CRT themes (Settings → Appearance can turn them off)."""
+        m = self.monitor
+        wanted = self.was_active and self.look == "crt" and scanlines_wanted(m.settings)
+        self.scanlines_shown = wanted
+        if wanted:
+            if self.scanlines is None:
+                self.scanlines = ScanlineOverlay(m)
+            self.scanlines.setGeometry(0, 0, m.width(), m.height())
+            self.scanlines.raise_()
+            self.scanlines.show()
+        elif self.scanlines is not None:
+            self.scanlines.hide()
+
+    def type_tick(self):
+        """v1.2.11: the CRT link: notice a new state at once, type it out, blink the cursor."""
+        if not self.isVisible() or self.look != "crt":
+            return
+        label = f"[{self.link_state()}]"
+        if self.typer.set_text(label):
+            self.relayout()                              # the box fits the new state
+            return
+        if self.typer.step():
+            link = next((s for s in (self.data or {}).get("shapes", ()) if s["id"] == "link"), None)
+            if link:
+                x, y, w, h = link["rect"]
+                self.update(QRect(int(x) - 2, int(y) - 2, int(w) + 4, int(h) + 4))
+
+    def tick(self):
+        if self.isVisible():
+            self.relayout()
+        if self.scanlines is not None and self.scanlines.isVisible():
+            self.scanlines.raise_()                # above panels docked again since
+
+    def resizeEvent(self, event):
+        if THEME.mode in FRAME_MODES:
+            self.relayout()
+        super().resizeEvent(event)
+
+    def block_at(self, pos):
+        for s in (self.data or {}).get("shapes", ()):
+            if s["id"] in ("waterfall", "screen", "analyze", "settings", "link"):
+                x, y, w, h = s["rect"]
+                if x <= pos.x() < x + w and y <= pos.y() < y + h:
+                    return s
+        return None
+
+    def mouseMoveEvent(self, event):
+        s = self.block_at(event.position())
+        hover = s["id"] if s else None
+        if hover != self.hover:
+            self.hover = hover
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hover else Qt.CursorShape.ArrowCursor)
+            self.setToolTip(s["tip"] if s else "")
+            self.update()
+
+    def leaveEvent(self, event):
+        self.hover = self.pressed = None
+        self.update()
+
+    def mousePressEvent(self, event):
+        s = self.block_at(event.position())
+        self.pressed = s["id"] if s else None
+        if s is None and getattr(self.monitor, "frameless", False):
+            self.monitor.start_window_move()          # v1.2.5: the frame moves a window without a title bar
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        s = self.block_at(event.position())
+        if s and s["id"] == self.pressed:
+            self.activate(s["id"])
+        self.pressed = None
+        self.update()
+
+    def activate(self, id_):
+        m = self.monitor
+        if id_ == "waterfall":
+            m.open_waterfall_window()
+        elif id_ == "screen":
+            m.screen_mirror.open()
+        elif id_ == "analyze":
+            m.open_analyze()
+        elif id_ == "settings":
+            m.open_settings()
+        elif id_ == "link":
+            m.statusBar().showMessage(f"Link: {self.link_state()}", 4000)
+
+    # ---- drawing ------------------------------------------------------------------------------------------
+    @staticmethod
+    def polygon(s):
+        return QPolygonF([QPointF(x, y) for x, y in s["pts"]])
+
+    @staticmethod
+    def alpha(colour, a):
+        c = QColor(colour)
+        c.setAlpha(a)
+        return c
+
+    def glow_outline(self, p, s, colour, width=1.6):
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for w, a in ((7, 34), (4, 70)):
+            p.setPen(QPen(self.alpha(colour, a), w))
+            p.drawPolygon(self.polygon(s))
+        p.setPen(QPen(QColor(colour), width))
+        p.drawPolygon(self.polygon(s))
+
+    def glow_text(self, p, rect, flags, text, colour, glow):
+        p.setPen(self.alpha(glow, 90))
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            p.drawText(rect.translated(dx, dy), flags, text)
+        p.setPen(QColor(colour))
+        p.drawText(rect, flags, text)
+
+    def draw_labels(self, p, s, colour, label=None):
+        m = lcars_metrics(THEME.scale, self.look)
+        x, y, w, h = s["rect"]
+        p.setPen(QColor(colour))
+        if s["label"]:
+            p.setFont(self.lcars_font(m["label_px"]))
+            p.drawText(QRectF(x + 4, y, w - 10, h - 3), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                       label or s["label"])
+        if s["code"]:
+            p.setFont(self.lcars_font(m["code_px"], False))
+            p.drawText(QRectF(x + 7, y + 3, w - 14, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                       s["code"])
+
+    def texts(self):
+        for t in self.data["texts"]:
+            x, y, w, h = t["rect"]
+            align = {"right": Qt.AlignmentFlag.AlignRight, "center": Qt.AlignmentFlag.AlignHCenter,
+                     "left": Qt.AlignmentFlag.AlignLeft}[t["align"]]
+            yield t, QRectF(x, y, w, h), align | Qt.AlignmentFlag.AlignVCenter
+
+    def paintEvent(self, event):
+        if not self.data:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        getattr(self, "paint_" + self.look, self.paint_lcars)(p)
+        p.end()
+
+    def paint_lcars(self, p):
+        p.fillRect(self.rect(), QColor(LCARS["black"]))
+        p.setPen(Qt.PenStyle.NoPen)
+        for s in self.data["shapes"]:
+            colour = QColor(LCARS[s["colour"]])
+            if s["id"] is not None and s["id"] == self.pressed:
+                colour = colour.darker(125)
+            elif s["id"] is not None and s["id"] == self.hover:
+                colour = colour.lighter(115)
+            p.setBrush(QBrush(colour))
+            p.drawPolygon(self.polygon(s))
+        for s in self.data["shapes"]:
+            self.draw_labels(p, s, LCARS["black"])
+        for t, rect, flags in self.texts():
+            p.setPen(QColor(LCARS[t["colour"]]))
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "orange"))
+            p.drawText(rect, flags, t["text"])
+
+    def centre_label(self, p, s, colour, text=None, px=None, family=None):
+        x, y, w, h = s["rect"]
+        p.setPen(QColor(colour))
+        p.setFont(self.lcars_font(px or self.metrics()["px"], True, family))
+        p.drawText(QRectF(x, y, w, h), Qt.AlignmentFlag.AlignCenter, text if text is not None else s["label"])
+
+    def metrics(self):
+        metrics = dict(RETRO_METRICS, crt=crt_metrics, lcd=lcd_metrics, neon=neon_metrics, punk=hud_metrics)
+        return metrics.get(self.look, crt_metrics)(THEME.scale)
+
+    def paint_crt(self, p):
+        c = CRT_PALETTES.get(THEME.mode, CRT_PALETTES["crt_green"])
+        p.fillRect(self.rect(), QColor(c["bg"]))
+        for s in self.data["shapes"]:
+            if s["kind"] == "bezel":
+                self.glow_outline(p, s, c["mid"], 2)
+            elif s["kind"] == "line":
+                (ax, ay), (bx, by) = s["pts"]
+                p.setPen(QPen(QColor(c["dim"]), 1.5))
+                p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            elif s["kind"] == "box":
+                lit = s["id"] in (self.hover, self.pressed) or (s["id"] == "link" and s["label"] == "RECEIVING")
+                if lit:                             # inverse video; RECEIVING stays lit while it lasts
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(QColor(c["mid"] if s["id"] == self.pressed else c["bright"])))
+                    p.drawPolygon(self.polygon(s))
+                # v1.2.10 monochrome: OFFLINE is the dimmer phosphor rather than red.
+                ink = c["black"] if lit else (c["mid"] if s["label"] == "OFFLINE" else c["bright"])
+                if s["id"] == "link":
+                    self.terminal_label(p, s, ink)
+                else:
+                    self.centre_label(p, s, ink, f"[{s['label']}]")
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "title"))
+            self.glow_text(p, rect, flags, t["text"], c["bright"], c["mid"])
+
+    def terminal_label(self, p, s, ink):
+        """v1.2.11: the link as terminal output: typed so far, then a block cursor (solid while typing, blinking
+        after), left-aligned so the line grows to the right."""
+        x, y, w, h = s["rect"]
+        text = f"[{s['label']}]"
+        same = self.typer.text == text                 # a new state not picked up yet starts empty
+        visible = self.typer.visible() if same else ""
+        cursor = self.typer.cursor_on() if same else True
+        font = self.lcars_font(self.metrics()["px"])
+        p.setFont(font)
+        p.setPen(QColor(ink))
+        fm = QFontMetricsF(font)
+        tx = x + 7
+        p.drawText(QRectF(tx, y, w - 7, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, visible)
+        if cursor:
+            cx = tx + fm.horizontalAdvance(visible)
+            ch = fm.ascent() + fm.descent()
+            p.fillRect(QRectF(cx + 1, y + (h - ch) / 2, fm.horizontalAdvance("M"), ch), QColor(ink))
+
+    def paint_lcd(self, p):
+        p.fillRect(self.rect(), QColor(LCD["case"]))
+        for s in self.data["shapes"]:
+            if s["kind"] == "display":
+                p.setPen(QPen(QColor(LCD["key"]), 3))
+                p.setBrush(QBrush(QColor(LCD["panel"])))
+                p.drawPolygon(self.polygon(s))
+            elif s["kind"] == "led":
+                x, y, w, h = s["rect"]
+                if s["id"] in (self.hover, self.pressed):
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QBrush(self.alpha(LCD["ink"], 40)))
+                    p.drawRect(QRectF(x, y, w, h))
+                led = {"OFFLINE": "#c0392b", "RECEIVING": "#f1c40f"}.get(s["label"], "#2ecc71")
+                r = min(7.0, h / 3)
+                p.setPen(QPen(QColor(LCD["ink"]), 1.5))
+                p.setBrush(QBrush(QColor(led)))
+                p.drawEllipse(QPointF(x + 4 + r, y + h / 2), r, r)
+                p.setPen(QColor(LCD["ink"]))
+                p.setFont(self.lcars_font(self.metrics()["px"], True, self.digits))
+                p.drawText(QRectF(x + 2 * r + 12, y, w - 2 * r - 12, h),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, s["label"])
+            elif s["kind"] == "key":
+                colour = QColor(LCD["key_hi"])
+                if s["id"] == self.pressed:
+                    colour = QColor(LCD["ink"])
+                elif s["id"] == self.hover:
+                    colour = colour.lighter(125)
+                p.setPen(QPen(QColor(LCD["case"]).darker(140), 1.5))
+                p.setBrush(QBrush(colour))
+                p.drawPolygon(self.polygon(s))
+                self.centre_label(p, s, LCD["light"])
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "ink", self.digits if t["colour"] == "digits" else None))
+            p.setPen(QColor(LCD["ink"]))
+            p.drawText(rect, flags, t["text"])
+
+    def paint_neon(self, p):
+        m = self.metrics()
+        p.fillRect(self.rect(), QColor(NEON["bg"]))
+        sunset = QLinearGradient(0, 0, self.width(), 0)
+        for at, colour in ((0.0, NEON["orange"]), (0.45, NEON["pink"]), (1.0, NEON["purple"])):
+            sunset.setColorAt(at, QColor(colour))
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            if s["kind"] == "sunset":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(sunset))
+                p.drawPolygon(self.polygon(s))
+                p.setPen(QPen(self.alpha(NEON["bg"], 90), 2))      # the sun's stripes
+                for i in range(1, 4):
+                    yy = y + h * (0.55 + 0.13 * i)
+                    p.drawLine(QPointF(x + m["radius"], yy), QPointF(x + w - m["radius"], yy))
+            elif s["kind"] == "grid":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(NEON["panel"])))
+                p.drawPolygon(self.polygon(s))
+                p.save()
+                path = QPainterPath()
+                path.addPolygon(self.polygon(s))
+                p.setClipPath(path)
+                p.setPen(QPen(self.alpha(NEON["pink"], 140), 1))
+                cx = self.width() / 2
+                for i in range(1, 6):
+                    ly = y + h * (i / 5) ** 1.8
+                    p.drawLine(QPointF(x, ly), QPointF(x + w, ly))
+                for i in range(-30, 31):
+                    p.drawLine(QPointF(cx + i * 8, y), QPointF(cx + i * 70, y + h * 1.2))
+                p.restore()
+                self.glow_outline(p, s, NEON["cyan"], 1.2)
+            elif s["kind"] == "glowbox":
+                self.glow_outline(p, s, NEON["pink"], 1.4)
+            elif s["kind"] == "pill":
+                colour = NEON[s["colour"]]
+                fill = QColor(NEON["panel"])
+                if s["id"] == self.pressed:
+                    fill = self.alpha(colour, 130)
+                elif s["id"] == self.hover:
+                    fill = self.alpha(colour, 70)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(fill))
+                p.drawPolygon(self.polygon(s))
+                self.glow_outline(p, s, colour, 1.6)
+                self.centre_label(p, s, NEON["white"] if s["id"] in (self.hover, self.pressed) else colour)
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "title"))
+            self.glow_text(p, rect, flags, t["text"], NEON["white"], NEON["purple"] if t["colour"] == "readout"
+                           else NEON["pink"])
+
+    def paint_punk(self, p):
+        m = self.metrics()
+        p.fillRect(self.rect(), QColor(PUNK["bg"]))
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            if s["kind"] == "circles":              # the title, one letter in each ring
+                d = m["circle"]
+                cx = x
+                p.setFont(self.lcars_font(round(d * 0.55)))
+                for ch in s["label"]:
+                    if ch == " ":
+                        cx += d // 2
+                        continue
+                    for wdt, a in ((5, 45), (2, 255)):
+                        p.setPen(QPen(self.alpha(PUNK["green"], a), wdt))
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.drawEllipse(QRectF(cx, y, d, d))
+                    p.setPen(QColor(PUNK["green"]))
+                    p.drawText(QRectF(cx, y, d, d), Qt.AlignmentFlag.AlignCenter, ch)
+                    cx += d + 6
+            elif s["kind"] == "tile":               # filled square keys with dark labels
+                colour = QColor(PUNK[s["colour"]])
+                if s["id"] == self.pressed:
+                    colour = colour.darker(135)
+                elif s["id"] == self.hover:
+                    colour = colour.lighter(120)
+                p.setPen(QPen(self.alpha(PUNK[s["colour"]], 90), 4))
+                p.setBrush(QBrush(colour))
+                p.drawRect(QRectF(x, y, w, h))
+                p.setPen(QColor(PUNK["dark"]))
+                p.setFont(self.lcars_font(m["code_px"], False))
+                p.drawText(QRectF(x + 5, y + 3, w - 10, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+                           s["code"])
+                p.setFont(self.lcars_font(m["px"]))
+                p.drawText(QRectF(x + 2, y + 8, w - 4, h - 8), Qt.AlignmentFlag.AlignCenter, s["label"])
+            elif s["kind"] == "chamfer":
+                self.glow_outline(p, s, PUNK["cyan"], 1.6)
+            elif s["kind"] == "ruler":              # a tick ruler with numbered marks, V00, V01…
+                base = y + 4
+                p.setPen(QPen(QColor(PUNK["green"]), 1.2))
+                p.drawLine(QPointF(x, base), QPointF(x + w, base))
+                step = max(8.0, m["circle"] / 3)
+                p.setFont(self.lcars_font(m["code_px"], False))
+                i, tx = 0, x
+                while tx <= x + w:
+                    major = i % 5 == 0
+                    p.drawLine(QPointF(tx, base), QPointF(tx, base + (8 if major else 4)))
+                    if major and tx + 30 <= x + w:
+                        p.drawText(QRectF(tx + 2, base + 6, 40, h - 8),
+                                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"V{i // 5:02d}")
+                    i += 1
+                    tx += step
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "title"))
+            self.glow_text(p, rect, flags, t["text"], PUNK["green"] if t["colour"] == "title" else PUNK["cyan"],
+                           PUNK["green"])
+
+    # ---- v1.2.8 painters ----------------------------------------------------------------------------------------
+    def frame_values(self):
+        """The frequency (MHz) and signal (dBm) on show, for the vintage dial and the cockpit tape."""
+        fields = getattr(self.monitor, "fields", None) or {}
+
+        def number(name):
+            try:
+                text = fields[name].text()
+            except (KeyError, AttributeError, RuntimeError, TypeError):
+                return None
+            match = re.search(r"-?\d+(?:\.\d+)?", text if isinstance(text, str) else "")
+            return float(match.group()) if match else None
+        rssi = number("RSSI")
+        return {"freq": number("Frequency"), "rssi": rssi if rssi is not None and rssi > -200 else None}
+
+    def sweep_tick(self):
+        """Radar: move the sweep and repaint only the scope."""
+        self.sweep = (getattr(self, "sweep", 0.0) + 6.0) % 360
+        for s in (self.data or {}).get("shapes", ()):
+            if s.get("kind") == "scope":
+                x, y, w, h = s["rect"]
+                self.update(QRect(int(x) - 2, int(y) - 2, int(w) + 4, int(h) + 4))
+
+    def paint_radar(self, p):
+        r = RADAR
+        p.fillRect(self.rect(), QColor(r["bg"]))
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            k = s["kind"]
+            if k == "scope":
+                d = min(w, h) - 4
+                cx, cy, rad = x + w / 2, y + h / 2, d / 2
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(r["panel"])))
+                p.drawEllipse(QPointF(cx, cy), rad, rad)
+                sweep = getattr(self, "sweep", 0.0)
+                for i in range(24):                     # the fading trail behind the sweep line
+                    p.setBrush(QBrush(self.alpha(r["green"], max(0, 70 - i * 3))))
+                    p.drawPie(QRectF(cx - rad, cy - rad, d, d), int((sweep + i * 3) * 16), 3 * 16)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(r["grid"]), 1.2))
+                for f in (0.33, 0.66, 1.0):
+                    p.drawEllipse(QPointF(cx, cy), rad * f, rad * f)
+                p.drawLine(QPointF(cx - rad, cy), QPointF(cx + rad, cy))
+                p.drawLine(QPointF(cx, cy - rad), QPointF(cx, cy + rad))
+                p.setPen(QPen(QColor(r["green"]), 2))
+                a = math.radians(sweep)
+                p.drawLine(QPointF(cx, cy), QPointF(cx + rad * math.cos(a), cy - rad * math.sin(a)))
+                p.setPen(QPen(QColor(r["dim"]), 1.5))
+                p.drawEllipse(QPointF(cx, cy), rad, rad)
+            elif k == "button":
+                colour = r[s["colour"]]
+                fill = QColor(r["panel"])
+                if s["id"] == self.pressed:
+                    fill = self.alpha(colour, 140)
+                elif s["id"] == self.hover:
+                    fill = self.alpha(colour, 60)
+                p.setPen(QPen(QColor(colour), 1.4))
+                p.setBrush(QBrush(fill))
+                p.drawPolygon(self.polygon(s))
+                self.centre_label(p, s, colour)
+            elif k == "outline":
+                p.setPen(QPen(QColor(r["dim"]), 1))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(x, y, w, h))
+                p.setPen(QPen(QColor(r["green"]), 2))
+                c = 14
+                for (ax, ay, dx, dy) in ((x, y, 1, 1), (x + w, y, -1, 1), (x, y + h, 1, -1), (x + w, y + h, -1, -1)):
+                    p.drawLine(QPointF(ax, ay), QPointF(ax + dx * c, ay))
+                    p.drawLine(QPointF(ax, ay), QPointF(ax, ay + dy * c))
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "title"))
+            p.setPen(QColor(r["green"] if t["colour"] == "title" else r["cyan"]))
+            p.drawText(rect, flags, t["text"])
+
+    def paint_field(self, p):
+        f = field_palette(THEME.mode)
+        w_, h_ = self.width(), self.height()
+        p.fillRect(self.rect(), QColor(f["plate"]))
+        p.setPen(QPen(self.alpha(f["edge"], 60), 1))      # brushed-metal lines
+        y = 2
+        while y < h_:
+            p.drawLine(QPointF(0, y), QPointF(w_, y))
+            y += 4
+        left, top, right, bottom = retro_margins("field", THEME.scale)
+        p.setPen(QPen(QColor(f["edge"]), 3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(left - 2, top - 2, w_ - left - right + 4, h_ - top - bottom + 4))
+        m = self.metrics()
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            k = s["kind"]
+            if k == "screw":
+                p.setPen(QPen(QColor(f["edge"]), 1))
+                p.setBrush(QBrush(QColor(f["screw"])))
+                p.drawEllipse(QRectF(x, y, w, h))
+                p.drawLine(QPointF(x + 2, y + h / 2), QPointF(x + w - 2, y + h / 2))
+            elif k == "window":
+                p.setPen(QPen(QColor(f["edge"]), 2))
+                p.setBrush(QBrush(QColor(f["window"])))
+                p.drawRect(QRectF(x, y, w, h))
+            elif k == "lamp":
+                lamp = f.get(s["colour"], f["amber"])
+                d = m["lamp"]
+                cy = y + h / 2
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(self.alpha(lamp, 70)))
+                p.drawEllipse(QPointF(x + d / 2 + 2, cy), d / 2 + 4, d / 2 + 4)
+                p.setPen(QPen(QColor(f["edge"]), 1.5))
+                p.setBrush(QBrush(QColor(lamp)))
+                p.drawEllipse(QPointF(x + d / 2 + 2, cy), d / 2, d / 2)
+                p.setPen(QColor(f["khaki"]))
+                p.setFont(self.lcars_font(m["px"]))
+                p.drawText(QRectF(x + d + 10, y, w - d - 10, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                           s["label"])
+            elif k == "toggle":                       # a toggle switch with its label beside it
+                tw = m["toggle"]
+                bx, by = x + 4, y + (h - tw) / 2
+                on = s["id"] in (self.hover, self.pressed)
+                p.setPen(QPen(QColor(f["edge"]), 1.5))
+                p.setBrush(QBrush(QColor(f["plate_dark"])))
+                p.drawRoundedRect(QRectF(bx, by, tw * 0.62, tw), 3, 3)
+                lever_y = by + (tw * 0.25 if on else tw * 0.75)
+                p.setPen(QPen(QColor(f["screw"]), 4))
+                p.drawLine(QPointF(bx + tw * 0.31, by + tw / 2), QPointF(bx + tw * 0.31, lever_y))
+                p.setPen(QColor(f["amber"] if s["id"] == self.pressed else f["khaki"]))
+                p.setFont(self.lcars_font(m["px"]))
+                p.drawText(QRectF(bx + tw * 0.62 + 8, y, w - tw, h),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, s["label"])
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], True))
+            if t["colour"] == "amber":
+                self.glow_text(p, rect, flags, t["text"], f["amber"], f["amber"])
+            else:
+                p.setPen(QColor(f["khaki"]))
+                p.drawText(rect, flags, t["text"])
+
+    def paint_nixie(self, p):
+        n = NIXIE
+        p.fillRect(self.rect(), QColor(n["bg"]))
+        m = self.metrics()
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            k = s["kind"]
+            if k == "base":
+                p.setPen(QPen(QColor(n["glass"]), 1.5))
+                p.setBrush(QBrush(QColor(n["base"])))
+                p.drawPolygon(self.polygon(s))
+            elif k == "tube":                         # glass tube, faint mesh, glowing numeral
+                p.setPen(QPen(self.alpha(n["cream"], 70), 1.2))
+                p.setBrush(QBrush(self.alpha(n["glass"], 120)))
+                p.drawPolygon(self.polygon(s))
+                p.setPen(QPen(self.alpha(n["dim"], 120), 0.6))
+                for i in range(1, 6):
+                    p.drawLine(QPointF(x + 4, y + h * i / 6), QPointF(x + w - 4, y + h * i / 6))
+                if s["label"].strip():
+                    p.setFont(self.lcars_font(h * 0.62, False))
+                    self.glow_text(p, QRectF(x, y, w, h), Qt.AlignmentFlag.AlignCenter, s["label"], n["orange"],
+                                   n["glow"])
+            elif k == "bulb":
+                d = m["bulb"]
+                cy = y + h / 2
+                lit = n["red"] if s["colour"] == "red" else n["orange"]
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(self.alpha(lit, 80)))
+                p.drawEllipse(QPointF(x + d / 2 + 2, cy), d / 2 + 4, d / 2 + 4)
+                p.setBrush(QBrush(QColor(lit)))
+                p.drawEllipse(QPointF(x + d / 2 + 2, cy), d / 2 - 2, d / 2 - 2)
+                p.setFont(self.lcars_font(m["px"]))
+                p.setPen(QColor(n["orange"]))
+                p.drawText(QRectF(x + d + 10, y, w - d - 10, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                           s["label"])
+            elif k == "capsule":
+                fill = self.alpha(n["glass"], 110)
+                if s["id"] == self.pressed:
+                    fill = self.alpha(n["orange"], 120)
+                elif s["id"] == self.hover:
+                    fill = self.alpha(n["orange"], 50)
+                p.setPen(QPen(self.alpha(n["cream"], 90), 1.2))
+                p.setBrush(QBrush(fill))
+                p.drawPolygon(self.polygon(s))
+                p.setFont(self.lcars_font(m["px"]))
+                self.glow_text(p, QRectF(x, y, w, h), Qt.AlignmentFlag.AlignCenter, s["label"], n["orange"], n["glow"])
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "title"))
+            self.glow_text(p, rect, flags, t["text"], n["orange"], n["glow"])
+
+    def paint_vintage(self, p):
+        v = VINTAGE
+        w_, h_ = self.width(), self.height()
+        grain = QLinearGradient(0, 0, 0, h_)
+        grain.setColorAt(0.0, QColor(v["wood_light"]))
+        grain.setColorAt(0.5, QColor(v["wood"]))
+        grain.setColorAt(1.0, QColor(v["wood_dark"]))
+        p.fillRect(self.rect(), QBrush(grain))
+        p.setPen(QPen(self.alpha(v["wood_dark"], 70), 1))     # wood grain
+        for i in range(0, h_, 7):
+            p.drawLine(QPointF(0, i), QPointF(w_, i + 3 * math.sin(i / 23.0)))
+        m = self.metrics()
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            k = s["kind"]
+            if k == "nameplate":
+                brass = QLinearGradient(0, y, 0, y + h)
+                brass.setColorAt(0.0, QColor(v["brass"]).lighter(125))
+                brass.setColorAt(1.0, QColor(v["brass_dark"]))
+                p.setPen(QPen(QColor(v["brass_dark"]), 1.5))
+                p.setBrush(QBrush(brass))
+                p.drawPolygon(self.polygon(s))
+                p.setFont(self.lcars_font(m["title_px"], True))
+                p.setPen(self.alpha(v["cream"], 160))
+                p.drawText(QRectF(x, y + 1, w, h), Qt.AlignmentFlag.AlignCenter, s["label"])
+                p.setPen(QColor(v["ink"]))
+                p.drawText(QRectF(x, y, w, h), Qt.AlignmentFlag.AlignCenter, s["label"])
+            elif k == "pilot":
+                lamp = v["needle"] if s["colour"] == "needle" else v["pilot"]
+                cy = y + h / 2
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(self.alpha(lamp, 90)))
+                p.drawEllipse(QPointF(x + 9, cy), 11, 11)
+                p.setPen(QPen(QColor(v["brass_dark"]), 2))
+                p.setBrush(QBrush(QColor(lamp)))
+                p.drawEllipse(QPointF(x + 9, cy), 7, 7)
+                p.setPen(QColor(v["cream"]))
+                p.setFont(self.lcars_font(m["px"]))
+                p.drawText(QRectF(x + 22, y, w - 22, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                           s["label"])
+            elif k == "dial":                         # the slide-rule dial, log scale 25–1300 MHz
+                p.setPen(QPen(QColor(v["brass_dark"]), 3))
+                p.setBrush(QBrush(QColor(v["dial"])))
+                p.drawPolygon(self.polygon(s))
+                x0, x1 = x + 14, x + w - 14
+                p.setFont(self.lcars_font(max(7, m["px"] - 2), False))
+                for mhz in (25, 30, 40, 50, 75, 100, 150, 200, 300, 400, 500, 700, 900, 1300):
+                    tx = dial_position(mhz, x0, x1)
+                    major = mhz in (25, 50, 100, 200, 400, 900, 1300)
+                    p.setPen(QPen(QColor(v["ink"]), 1.2))
+                    p.drawLine(QPointF(tx, y + 8), QPointF(tx, y + (20 if major else 14)))
+                    if major and x1 - x0 > 260:
+                        p.drawText(QRectF(tx - 30, y + 20, 60, 16), Qt.AlignmentFlag.AlignCenter, str(mhz))
+                p.drawText(QRectF(x0, y + h - 20, x1 - x0, 16), Qt.AlignmentFlag.AlignCenter, "MEGACYCLES")
+                nx = dial_position(s.get("value"), x0, x1)
+                if nx is not None:
+                    p.setPen(QPen(QColor(v["needle"]), 2.5))
+                    p.drawLine(QPointF(nx, y + 5), QPointF(nx, y + h - 5))
+            elif k == "knob":
+                d = m["knob"]
+                cx, cy = x + w / 2, y + d / 2 + 2
+                knob = QLinearGradient(cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2)
+                knob.setColorAt(0.0, QColor(v["brass"]).lighter(130))
+                knob.setColorAt(1.0, QColor(v["brass_dark"]))
+                p.setPen(QPen(QColor(v["wood_dark"]), 2))
+                p.setBrush(QBrush(knob))
+                p.drawEllipse(QPointF(cx, cy), d / 2, d / 2)
+                turned = 55 if s["id"] in (self.hover, self.pressed) else 0
+                a = math.radians(90 - turned)
+                p.setPen(QPen(QColor(v["ink"]), 2.5))
+                p.drawLine(QPointF(cx, cy), QPointF(cx + d * 0.4 * math.cos(a), cy - d * 0.4 * math.sin(a)))
+                p.setPen(QColor(v["cream"]))
+                p.setFont(self.lcars_font(max(7, m["px"] - 2), True))
+                p.drawText(QRectF(x - 4, cy + d / 2 + 2, w + 8, h - d - 4), Qt.AlignmentFlag.AlignHCenter
+                           | Qt.AlignmentFlag.AlignTop, s["label"])
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], False))
+            p.setPen(QColor(v["cream"]))
+            p.drawText(rect, flags, t["text"])
+
+    def paint_aviation(self, p):
+        a = AVIATION
+        p.fillRect(self.rect(), QColor(a["bezel"]))
+        left, top, right, bottom = retro_margins("aviation", THEME.scale)
+        p.setPen(QPen(QColor(a["bezel_hi"]), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(left - 3, top - 3, self.width() - left - right + 6,
+                                 self.height() - top - bottom + 6), 6, 6)
+        m = self.metrics()
+        for s in self.data["shapes"]:
+            x, y, w, h = s["rect"]
+            k = s["kind"]
+            if k == "annunciator":
+                colour = a[s["colour"]]
+                p.setPen(QPen(QColor(colour), 1.5))
+                p.setBrush(QBrush(QColor(a["black"])))
+                p.drawRect(QRectF(x, y, w, h))
+                self.centre_label(p, s, colour)
+            elif k == "tape":                         # signal strength tape, −120 to −20 dBm, value boxed
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(a["black"])))
+                p.drawRect(QRectF(x, y, w, h))
+                value = s.get("value")
+                centre = value if isinstance(value, (int, float)) else -80.0
+                ppd = 4.0                              # pixels per dB
+                p.setFont(self.lcars_font(max(7, m["px"] - 2), False))
+                for db in range(-140, 1, 5):
+                    ty = y + h / 2 - (db - centre) * ppd
+                    if not y + 2 <= ty <= y + h - 2:
+                        continue
+                    major = db % 10 == 0
+                    p.setPen(QPen(QColor(a["white"]), 1))
+                    p.drawLine(QPointF(x + w - (12 if major else 6), ty), QPointF(x + w, ty))
+                    if major:
+                        p.drawText(QRectF(x + 2, ty - 8, w - 16, 16),
+                                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(db))
+                box = QRectF(x, y + h / 2 - 13, w, 26)
+                p.setPen(QPen(QColor(a["green"] if value is not None else a["amber"]), 1.5))
+                p.setBrush(QBrush(QColor(a["black"])))
+                p.drawRect(box)
+                p.setFont(self.lcars_font(m["px"], True))
+                p.setPen(QColor(a["white"] if value is not None else a["amber"]))
+                p.drawText(box, Qt.AlignmentFlag.AlignCenter, f"{value:.0f}" if value is not None else "---")
+                p.setFont(self.lcars_font(max(7, m["px"] - 3), False))
+                p.setPen(QColor(a["cyan"]))
+                p.drawText(QRectF(x, y + 2, w, 14), Qt.AlignmentFlag.AlignCenter, "RSSI dBm")
+            elif k == "softkey":
+                fill = QColor(a["bezel_hi"])
+                if s["id"] == self.pressed:
+                    fill = QColor(a["cyan"])
+                elif s["id"] == self.hover:
+                    fill = fill.lighter(130)
+                p.setPen(QPen(QColor(a["black"]), 1.5))
+                p.setBrush(QBrush(fill))
+                p.drawRoundedRect(QRectF(x, y, w, h), 4, 4)
+                self.centre_label(p, s, a["black"] if s["id"] == self.pressed else a["cyan"])
+        for t, rect, flags in self.texts():
+            p.setFont(self.lcars_font(t["px"], t["colour"] == "title"))
+            p.setPen(QColor(a["white"] if t["colour"] == "title" else a["green"]))
+            p.drawText(rect, flags, t["text"])
+
+
+# ---- Live Transcript panel (v1.2.12) -------------------------------------------------------------------------
+# The latest transcripts in large text, in the theme's own style. A panel like LIVE MONITOR: docked in the main
+# window, or floating as its own window (frameless, on top of other programs, optionally click-through).
+# Shown and hidden with View → Live Transcript, its keyboard shortcut, a macro keypad key, or from anywhere on
+# the desktop with `sds100-monitor --toggle-transcript` (a KDE global shortcut can run that).
+LIVE_TRANSCRIPT_DEFAULTS = {
+    "lines": 3,               # transcripts shown
+    "newest": "bottom",       # bottom (like subtitles) or top
+    "size": 130,              # text size, % of the theme's
+    "time": True, "channel": True, "units": True, "codes": False, "silent": False,
+    "clear_after": 0,         # seconds without a new transcript before the text clears (0 = never)
+    "on_top": True,           # floating: above other programs
+    "click_through": False,   # floating: clicks go to whatever is behind it
+    "opacity": 92,            # floating: % opaque
+    "shortcut": "Ctrl+Shift+L",
+}
+LIVE_TRANSCRIPT_COMMANDS = {"--toggle-transcript": "toggle", "--show-transcript": "show",
+                            "--hide-transcript": "hide"}
+LIVE_TRANSCRIPT_TITLE = "LIVE TRANSCRIPT"
+
+
+def live_transcript_option(settings, key):
+    """One Live Transcript setting from QSettings (live_transcript/<key>), with its type and limits."""
+    default = LIVE_TRANSCRIPT_DEFAULTS[key]
+    try:
+        value = settings.value("live_transcript/" + key, default)
+    except Exception:
+        return default
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else str(value).lower() == "true"
+    if isinstance(default, int):
+        limits = {"lines": (1, 12), "size": (60, 300), "clear_after": (0, 3600), "opacity": (30, 100)}[key]
+        return max(limits[0], min(limits[1], int_or(value, default)))
+    value = str(value or "").strip()
+    if key == "newest":
+        return value if value in ("top", "bottom") else default
+    return value
+
+
+def live_transcript_command(argv):
+    """'toggle', 'show' or 'hide' when the Monitor was started with one of LIVE_TRANSCRIPT_COMMANDS, else None."""
+    for arg in argv[1:]:
+        if arg in LIVE_TRANSCRIPT_COMMANDS:
+            return LIVE_TRANSCRIPT_COMMANDS[arg]
+    return None
+
+
+def normal_shortcut(text):
+    """A shortcut as Qt writes it ('ctrl+shift+l' → 'Ctrl+Shift+L'); '' for none."""
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    names = {"ctrl": "Ctrl", "control": "Ctrl", "shift": "Shift", "alt": "Alt", "meta": "Meta", "super": "Meta",
+             "win": "Meta"}
+    parts = [p.strip() for p in text.replace(" ", "").split("+")]
+    if not all(parts):
+        return text
+    out = [names.get(p.lower(), p.upper() if len(p) == 1 else p[:1].upper() + p[1:]) for p in parts[:-1]]
+    key = parts[-1]
+    out.append(key.upper() if len(key) == 1 else names.get(key.lower(), key[:1].upper() + key[1:]))
+    return "+".join(out)
+
+
+def wrap_words(text, width, measure):
+    """Lines of `text` no wider than `width` by measure(str); words longer than a line are broken. Keeps the
+    text's own line breaks."""
+    out = []
+    for para in str(text or "").split("\n"):
+        line = ""
+        for word in para.split():
+            trial = f"{line} {word}" if line else word
+            if measure(trial) <= width or not line and measure(word) <= width:
+                line = trial
+                continue
+            if line:
+                out.append(line)
+                line = ""
+            while measure(word) > width and len(word) > 1:
+                n = len(word) - 1
+                while n > 1 and measure(word[:n]) > width:
+                    n -= 1
+                out.append(word[:n])
+                word = word[n:]
+            line = word
+        out.append(line)
+    return out
+
+
+def live_transcript_entry(row, unit_title=uid_label, codes=None, opts=None):
+    """What the panel shows for one transcript row (TRANSCRIPT_HEADERS): {key, time, where, units, body, codes},
+    or None for a call with no speech (unless silent calls are shown)."""
+    opts = opts or LIVE_TRANSCRIPT_DEFAULTS
+    if not row or len(row) < 9:
+        return None
+    text = (row[8] or "").strip()
+    if not text and not opts.get("silent"):
+        return None
+    try:
+        parts = transcript_parts(row)
+    except Exception:                      # speaker files unreadable: the plain transcript
+        parts = None
+    body = parts_text(parts, unit_title) or text or "(no speech)"
+    talkgroup = row[4] if row[4] not in ("", "—") else ""
+    where = row[3] or row[2] or row[1] or talkgroup
+    if talkgroup and talkgroup not in where and not where.endswith(talkgroup):
+        where = f"{where} · {talkgroup}" if where else talkgroup
+    try:
+        names = [unit_title(k) for k in units_in(row[5])]
+    except Exception:
+        names = []
+    found = []
+    if text and codes is not None:
+        try:
+            found = [f"{code} {meaning}" for _raw, code, meaning, _l in codes(text, (row[2], row[3], row[4]))]
+        except Exception:                  # decoding must never stop the panel
+            found = []
+    return {"key": row[7] or row[0], "time": (row[0] or "")[11:19], "where": where, "units": ", ".join(names),
+            "body": body, "codes": " · ".join(found), "silent": not text}
+
+
+def live_transcript_meta(entry, opts):
+    """The small line above a transcript: time, channel and units, as chosen in the settings."""
+    bits = []
+    if opts.get("time") and entry.get("time"):
+        bits.append(entry["time"])
+    if opts.get("channel") and entry.get("where"):
+        bits.append(entry["where"])
+    if opts.get("units") and entry.get("units"):
+        bits.append(entry["units"])
+    return "  ·  ".join(bits)
+
+
+def live_transcript_look(mode):
+    """The panel's colours and decoration in a theme. Framed themes use their frame's own colours; the others
+    their theme colours. Keys: style, bg, text, dim, accent, on_accent, line, glow, decor, title_font, body_font."""
+    style = frame_style(mode)
+    if style == "lcars":
+        return dict(style=style, bg=LCARS["black"], text=LCARS["peach"], dim=LCARS["tan"], accent=LCARS["orange"],
+                    on_accent=LCARS["black"], line=LCARS["lilac"], glow=None, decor="elbow", title_font=True,
+                    body_font=True)
+    if style == "crt":
+        c = CRT_PALETTES.get(mode, CRT_PALETTES["crt_green"])
+        return dict(style=style, bg=c["bg"], text=c["bright"], dim=c["mid"], accent=c["bright"], on_accent=c["black"],
+                    line=c["mid"], glow=c["mid"], decor="bezel", title_font=True, body_font=True)
+    if style == "lcd":
+        return dict(style=style, bg=LCD["panel"], text=LCD["ink"], dim=LCD["case"], accent=LCD["case"],
+                    on_accent=LCD["light"], line=LCD["key"], glow=None, decor="case", title_font=False,
+                    body_font=False)
+    if style == "neon":
+        return dict(style=style, bg=NEON["bg"], text=NEON["white"], dim=NEON["cyan"], accent=NEON["pink"],
+                    on_accent=NEON["white"], line=NEON["pink"], glow=NEON["purple"], decor="glow", title_font=True,
+                    body_font=False)
+    if style == "punk":
+        return dict(style=style, bg=PUNK["bg"], text=PUNK["white"], dim=PUNK["cyan"], accent=PUNK["green"],
+                    on_accent=PUNK["dark"], line=PUNK["cyan"], glow=PUNK["teal"], decor="brackets", title_font=True,
+                    body_font=True)
+    if style == "radar":
+        return dict(style=style, bg=RADAR["bg"], text=RADAR["mint"], dim=RADAR["green"], accent=RADAR["green"],
+                    on_accent=RADAR["dark"], line=RADAR["dim"], glow=RADAR["green"], decor="grid", title_font=True,
+                    body_font=True)
+    if style == "field":
+        f = field_palette(mode)
+        return dict(style=style, bg=f["window"], text=f["amber"], dim=f["khaki"], accent=f["plate"],
+                    on_accent=f["khaki_hi"], line=f["plate_dark"], glow=None, decor="plate", title_font=True,
+                    body_font=False)
+    if style == "nixie":
+        return dict(style=style, bg=NIXIE["bg"], text=NIXIE["orange"], dim=NIXIE["cream"], accent=NIXIE["base"],
+                    on_accent=NIXIE["orange"], line=NIXIE["glass"], glow=NIXIE["glow"], decor="glass",
+                    title_font=True, body_font=False)
+    if style == "vintage":
+        return dict(style=style, bg=VINTAGE["dial"], text=VINTAGE["ink"], dim=VINTAGE["brass_dark"],
+                    accent=VINTAGE["wood"], on_accent=VINTAGE["cream"], line=VINTAGE["wood_dark"], glow=None,
+                    decor="wood", title_font=True, body_font=True)
+    if style == "aviation":
+        return dict(style=style, bg=AVIATION["black"], text=AVIATION["white"], dim=AVIATION["cyan"],
+                    accent=AVIATION["bezel"], on_accent=AVIATION["green"], line=AVIATION["bezel_hi"], glow=None,
+                    decor="bezel_plain", title_font=True, body_font=True)
+    accent = THEME.colour("#2167b1")
+    return dict(style=None, bg=THEME.colour("#171b22"), text=THEME.colour("#e9eef5"), dim=THEME.colour("#a5bdd2"),
+                accent=accent, on_accent=THEME.colour("#e9eef5") if THEME.mode == "night" else "#ffffff",
+                line=THEME.colour("#40536b"), glow=None, decor="stripe", title_font=False, body_font=False)
+
+
+LIVE_TRANSCRIPT_KEEP = 200          # v1.2.15: calls kept to scroll back through
+
+
+class LiveTranscriptView(QWidget):
+    """The panel's body: the latest transcripts, painted in the theme's style (newest brightest)."""
+    PAD = 12
+
+    def __init__(self, monitor):
+        super().__init__()
+        self.monitor = monitor
+        self.entries = []                  # newest last
+        self.last_added = 0.0
+        self.typer = TerminalTyper()       # CRT: the newest transcript types out
+        self.type_timer = QTimer(self)
+        self.type_timer.setInterval(TerminalTyper.STEP_MS)
+        self.type_timer.timeout.connect(self.type_tick)
+        self.clear_timer = QTimer(self)
+        self.clear_timer.setSingleShot(True)
+        self.clear_timer.timeout.connect(self.update)
+        self.look = live_transcript_look(THEME.mode)
+        self.setMinimumSize(220, 70)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(lambda point: self.monitor.live_transcript_menu(
+            self.mapToGlobal(point)))
+        self.back = 0                      # v1.2.15: calls scrolled back from the newest
+        self.bar = QScrollBar(Qt.Orientation.Vertical, self)
+        self.bar.setToolTip("Scroll back through today's calls (or use the mouse wheel). At the newest call it "
+                            "follows new ones; double-click goes back there.")
+        self.bar.valueChanged.connect(self.bar_moved)
+        self.bar.hide()
+
+    def opts(self):
+        return {k: live_transcript_option(self.monitor.settings, k) for k in LIVE_TRANSCRIPT_DEFAULTS}
+
+    def codes(self, text, where):
+        book = getattr(self.monitor, "ten_codes", None)
+        return book.decode(text, where) if book is not None else []
+
+    def add(self, row):
+        opts = self.opts()
+        entry = live_transcript_entry(row, self.monitor.unit_title, self.codes if opts["codes"] else None, opts)
+        if entry is None:
+            return False
+        self.mark_entry(entry, row)
+        self.entries = [e for e in self.entries if e["key"] != entry["key"]] + [entry]
+        del self.entries[:-LIVE_TRANSCRIPT_KEEP]
+        if self.back:
+            self.back += 1                 # v1.2.15: keep showing the calls you scrolled to
+        self.sync_bar()
+        self.last_added = time.monotonic()
+        if self.look["style"] == "crt":
+            self.typer.set_text("")
+            self.typer.set_text(entry["body"])
+            self.type_timer.start()
+        if opts["clear_after"]:
+            self.clear_timer.start(opts["clear_after"] * 1000 + 50)
+        self.update()
+        return True
+
+    def load_today(self):
+        """The day's last transcripts, so the panel isn't empty when the Monitor starts."""
+        try:
+            rows = sorted(read_transcripts(datetime.now().strftime("%Y-%m-%d")).values(), key=lambda r: r[0])
+        except Exception:
+            rows = []
+        opts = self.opts()
+        for row in rows[-LIVE_TRANSCRIPT_KEEP:]:
+            entry = live_transcript_entry(row, self.monitor.unit_title, self.codes if opts["codes"] else None, opts)
+            if entry is not None:
+                self.mark_entry(entry, row)
+                self.entries = [e for e in self.entries if e["key"] != entry["key"]] + [entry]
+        del self.entries[:-LIVE_TRANSCRIPT_KEEP]
+        self.back = 0
+        self.sync_bar()
+        self.update()
+
+    def window_entries(self, lines):
+        """v1.2.15: the calls shown: the newest `lines`, or further back when scrolled."""
+        self.back = max(0, min(self.back, len(self.entries) - lines))
+        end = len(self.entries) - self.back
+        return self.entries[max(0, end - lines):end]
+
+    def sync_bar(self):
+        opts = self.opts()
+        lines = opts["lines"]
+        top = max(0, len(self.entries) - lines)
+        self.back = max(0, min(self.back, top))
+        self.bar.blockSignals(True)
+        self.bar.setRange(0, top)
+        self.bar.setPageStep(lines)
+        # newest at the bottom: the bar's bottom is the newest; newest at the top: its top is
+        self.bar.setValue(self.back if opts["newest"] == "top" else top - self.back)
+        self.bar.blockSignals(False)
+        self.bar.setVisible(top > 0)
+        self.place_bar()
+
+    def place_bar(self):
+        width = self.bar.sizeHint().width()
+        self.bar.setGeometry(self.width() - width - 3, 4, width, max(10, self.height() - 8))
+
+    def bar_moved(self, value):
+        self.back = value if self.opts()["newest"] == "top" else self.bar.maximum() - value
+        self.update()
+
+    def scroll_by(self, calls):
+        """Positive: back to older calls; negative: towards the newest."""
+        self.back = max(0, self.back + calls)
+        self.sync_bar()
+        self.update()
+
+    def wheelEvent(self, event):
+        steps = round(event.angleDelta().y() / 120)
+        if not steps:
+            return super().wheelEvent(event)
+        self.scroll_by(-steps if self.opts()["newest"] == "top" else steps)
+        event.accept()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.place_bar()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.back:
+            self.scroll_by(-self.back)
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mark_entry(self, entry, row):
+        """v1.2.14: the words the speech engine was unsure of on this call."""
+        on, below = unsure_settings(self.monitor.settings)
+        try:
+            entry["unsure"] = unsure_word_set(row, below) if on else set()
+        except Exception:                          # the panel must never stop transcription
+            entry["unsure"] = set()
+
+    def restyle(self):
+        self.look = live_transcript_look(THEME.mode)
+        if self.look["style"] != "crt":
+            self.type_timer.stop()
+        self.update()
+
+    def type_tick(self):
+        if not self.isVisible() or self.look["style"] != "crt":
+            self.type_timer.stop()
+            return
+        for _ in range(3):                   # three characters a step: a call types out in a few seconds
+            changed = self.typer.step()
+            if not self.typer.typing():
+                break
+        if changed:
+            self.update()
+
+    # ---- drawing ------------------------------------------------------------------------------------------
+    def font_for(self, px, bold=False, frame_font=False):
+        family = lcars_font_family(self.look["style"]) if frame_font and self.look["style"] else None
+        f = QFont(family) if family else (mono_font() if self.look["style"] in ("crt", "lcd", "radar") else QFont())
+        f.setPixelSize(max(8, int(px)))
+        f.setBold(bold)
+        return f
+
+    def cleared(self, opts):
+        return bool(opts["clear_after"]) and self.last_added and \
+            time.monotonic() - self.last_added > opts["clear_after"]
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        look, opts = self.look, self.opts()
+        r = QRectF(self.rect())
+        self.paint_background(p, r, look)
+        inner = r.adjusted(self.PAD + self.decor_left(), self.PAD, -self.PAD, -self.PAD)
+        if self.bar.isVisible():                                       # v1.2.15
+            inner.adjust(0, 0, -(self.bar.width() + 2), 0)
+        body_px = 15 * THEME.scale * opts["size"] / 100
+        meta_px = max(9.0, body_px * 0.72)
+        body_font = self.font_for(body_px, False, look["body_font"])
+        meta_font = self.font_for(meta_px, True, look["title_font"])
+        bm, mm = QFontMetricsF(body_font), QFontMetricsF(meta_font)
+        shown = [] if self.cleared(opts) else self.window_entries(opts["lines"])
+        if not shown:
+            p.setFont(meta_font)
+            p.setPen(QColor(look["dim"]))
+            p.drawText(inner, Qt.AlignmentFlag.AlignCenter.value | Qt.TextFlag.TextWordWrap.value, self.idle_text())
+            p.end()
+            return
+        blocks = []                          # (entry, meta, body lines, codes lines, height), oldest first
+        for e in shown:
+            meta = live_transcript_meta(e, opts)
+            body = e["body"]
+            if look["style"] == "crt" and e is self.entries[-1] and self.typer.text == body:
+                body = self.typer.visible()
+            lines = wrap_words(body, inner.width(), bm.horizontalAdvance) or [""]
+            codes = wrap_words("→ " + e["codes"], inner.width(), mm.horizontalAdvance) if e["codes"] else []
+            h = (mm.height() if meta else 0) + len(lines) * bm.lineSpacing() + len(codes) * mm.height()
+            blocks.append((e, meta, lines, codes, h))
+        gap = bm.lineSpacing() * 0.45
+        order = blocks
+        if opts["newest"] == "top":
+            order = list(reversed(blocks))
+            y = inner.top()
+        else:
+            total = sum(b[4] for b in blocks) + gap * (len(blocks) - 1)
+            y = max(inner.top(), inner.bottom() - total) if total <= inner.height() else inner.bottom() - total
+        p.setClipRect(inner.adjusted(-2, -2, 2, 2))
+        count = len(order)
+        for i, (e, meta, lines, codes, h) in enumerate(order):
+            newest = e is self.entries[-1]
+            age = (count - 1 - i) if opts["newest"] == "bottom" else i
+            fade = max(90, 255 - age * 70)
+            if meta:
+                p.setFont(meta_font)
+                p.setPen(self.ink(look["accent"] if newest and look["decor"] not in ("case", "plate", "glass",
+                                                                                     "wood", "bezel_plain")
+                                  else look["dim"], fade))
+                p.drawText(QRectF(inner.left(), y, inner.width(), mm.height()),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                           mm.elidedText(meta, Qt.TextElideMode.ElideRight, inner.width()))
+                y += mm.height()
+            p.setFont(body_font)
+            for line in lines:
+                rect = QRectF(inner.left(), y, inner.width(), bm.lineSpacing())
+                self.body_text(p, rect, line, fade, e.get("silent"), e.get("unsure"))
+                y += bm.lineSpacing()
+            if look["style"] == "crt" and newest and self.typer.text == e["body"] and self.typer.cursor_on():
+                last = lines[-1] if lines else ""
+                cx = inner.left() + bm.horizontalAdvance(last) + 2
+                p.fillRect(QRectF(cx, y - bm.lineSpacing() + (bm.lineSpacing() - bm.height()) / 2,
+                                  bm.horizontalAdvance("M"), bm.height()), QColor(look["text"]))
+            p.setFont(meta_font)
+            for line in codes:
+                p.setPen(self.ink(look["dim"], fade))
+                p.drawText(QRectF(inner.left(), y, inner.width(), mm.height()),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, line)
+                y += mm.height()
+            y += gap
+        p.setClipping(False)
+        if self.back:                       # v1.2.15: scrolled back; how many newer calls wait
+            p.setFont(meta_font)
+            hint = f"{'▲' if opts['newest'] == 'top' else '▼'} {self.back} newer"
+            w = mm.horizontalAdvance(hint) + 12
+            box = QRectF(inner.right() - w, inner.top() if opts["newest"] == "top" else inner.bottom() - mm.height() - 4,
+                         w, mm.height() + 4)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(look["bg"]))
+            p.drawRoundedRect(box, 4, 4)
+            p.setPen(QColor(look["accent"]))
+            p.drawText(box, Qt.AlignmentFlag.AlignCenter, hint)
+        if look["style"] == "crt" and scanlines_wanted(self.monitor.settings) and self.window() is not self.monitor:
+            # floating: its own scanlines (docked, the main window's already cover it)
+            line = QColor(0, 0, 0, 72)
+            yy = 0
+            while yy < self.height():
+                p.fillRect(0, yy, self.width(), 1, line)
+                yy += 3
+        p.end()
+
+    def idle_text(self):
+        t = getattr(self.monitor, "transcriber", None)
+        if t is not None and not getattr(t, "auto", True):
+            return "Transcription is off. Turn it on in the Transcription window or Settings → Transcription."
+        return "Waiting for the next transcript…"
+
+    @staticmethod
+    def ink(colour, alpha=255):
+        c = QColor(colour)
+        c.setAlpha(alpha)
+        return c
+
+    def body_text(self, p, rect, text, fade, silent=False, unsure=None):
+        look = self.look
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        colour = look["dim"] if silent else look["text"]
+        if look["glow"] and look["decor"] in ("bezel", "glow", "glass", "grid"):
+            p.setPen(self.ink(look["glow"], min(fade, 90)))
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                p.drawText(rect.translated(dx, dy), flags, text)
+        if not unsure or not any(_norm_word(t) in unsure for t in text.split()):
+            p.setPen(self.ink(colour, fade))
+            p.drawText(rect, flags, text)
+            return
+        # v1.2.14: words the speech engine was unsure of: dimmer, with a dotted line under them
+        fm = QFontMetricsF(p.font())
+        x = rect.left()
+        for token in re.split(r"(\s+)", text):
+            if not token:
+                continue
+            width = fm.horizontalAdvance(token)
+            doubtful = not token.isspace() and _norm_word(token) in unsure
+            p.setPen(self.ink(look["dim"] if doubtful else colour, fade))
+            p.drawText(QRectF(x, rect.top(), width + 2, rect.height()), flags, token)
+            if doubtful:
+                y = rect.center().y() + fm.ascent() / 2 + 2
+                p.setPen(QPen(self.ink(look["dim"], fade), 1, Qt.PenStyle.DotLine))
+                p.drawLine(QPointF(x, y), QPointF(x + width, y))
+            x += width
+
+    def decor_left(self):
+        return {"elbow": 14, "stripe": 4, "case": 6, "plate": 8, "wood": 8}.get(self.look["decor"], 2)
+
+    def paint_background(self, p, r, look):
+        decor = look["decor"]
+        p.setPen(Qt.PenStyle.NoPen)
+        if decor == "case":                                   # LCD: the dark case round a light display
+            p.fillRect(r, QColor(LCD["case"]))
+            p.setBrush(QColor(look["bg"]))
+            p.setPen(QPen(QColor(LCD["key"]), 3))
+            p.drawRoundedRect(r.adjusted(5, 5, -5, -5), 6, 6)
+        elif decor == "plate":                                # field radio: an olive plate, screws, a dark window
+            pal = field_palette(THEME.mode)
+            p.fillRect(r, QColor(pal["plate"]))
+            p.setBrush(QColor(look["bg"]))
+            p.setPen(QPen(QColor(pal["edge"]), 2))
+            p.drawRoundedRect(r.adjusted(7, 7, -7, -7), 4, 4)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(pal["screw"]))
+            for x, y in ((r.left() + 3.5, r.top() + 3.5), (r.right() - 3.5, r.top() + 3.5),
+                         (r.left() + 3.5, r.bottom() - 3.5), (r.right() - 3.5, r.bottom() - 3.5)):
+                p.drawEllipse(QPointF(x, y), 2.2, 2.2)
+        elif decor == "wood":                                 # vintage receiver: a wooden edge round the dial
+            p.fillRect(r, QColor(VINTAGE["wood"]))
+            p.setBrush(QColor(look["bg"]))
+            p.setPen(QPen(QColor(VINTAGE["brass"]), 2))
+            p.drawRoundedRect(r.adjusted(7, 7, -7, -7), 10, 10)
+        else:
+            p.fillRect(r, QColor(look["bg"]))
+        if decor == "elbow":                                  # LCARS: the side bar continuing the title's elbow
+            p.setBrush(QColor(look["accent"]))
+            p.drawRect(QRectF(r.left(), r.top(), 10, r.height() - 14))
+            p.setBrush(QColor(LCARS["lilac"]))
+            p.drawRoundedRect(QRectF(r.left(), r.bottom() - 12, 40, 12), 6, 6)
+        elif decor == "stripe":
+            p.setBrush(QColor(look["accent"]))
+            p.drawRect(QRectF(r.left(), r.top(), 4, r.height()))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(look["line"]), 1))
+            p.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+        elif decor == "bezel":                                # CRT: a glowing rounded bezel
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for w, a in ((6, 34), (3, 70)):
+                p.setPen(QPen(self.ink(look["glow"], a), w))
+                p.drawRoundedRect(r.adjusted(3, 3, -3, -3), 12, 12)
+            p.setPen(QPen(QColor(look["line"]), 1.6))
+            p.drawRoundedRect(r.adjusted(3, 3, -3, -3), 12, 12)
+        elif decor == "glow":                                 # neon: a sunset-gradient tube with a glow
+            grad = QLinearGradient(r.left(), 0, r.right(), 0)
+            for at, colour in ((0.0, NEON["orange"]), (0.45, NEON["pink"]), (1.0, NEON["purple"])):
+                grad.setColorAt(at, QColor(colour))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for w, a in ((7, 40), (4, 80)):
+                p.setPen(QPen(self.ink(NEON["pink"], a), w))
+                p.drawRoundedRect(r.adjusted(4, 4, -4, -4), 14, 14)
+            p.setPen(QPen(QBrush(grad), 2))
+            p.drawRoundedRect(r.adjusted(4, 4, -4, -4), 14, 14)
+        elif decor in ("brackets", "grid"):                   # HUD and radar: corner brackets (radar: a grid)
+            if decor == "grid":
+                p.setPen(QPen(QColor(RADAR["grid"]), 1))
+                step = 24
+                x = r.left() + step
+                while x < r.right():
+                    p.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+                    x += step
+                y = r.top() + step
+                while y < r.bottom():
+                    p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+                    y += step
+            p.setPen(QPen(QColor(look["accent"]), 2))
+            n = 16
+            for (x, y, dx, dy) in ((r.left() + 2, r.top() + 2, 1, 1), (r.right() - 2, r.top() + 2, -1, 1),
+                                   (r.left() + 2, r.bottom() - 2, 1, -1), (r.right() - 2, r.bottom() - 2, -1, -1)):
+                p.drawLine(QPointF(x, y), QPointF(x + dx * n, y))
+                p.drawLine(QPointF(x, y), QPointF(x, y + dy * n))
+        elif decor == "glass":                                # nixie: a glass tube outline
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(look["line"]), 2))
+            p.drawRoundedRect(r.adjusted(3, 3, -3, -3), 16, 16)
+        elif decor == "bezel_plain":                          # glass cockpit: a grey instrument bezel
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(AVIATION["bezel"]), 5))
+            p.drawRoundedRect(r.adjusted(2.5, 2.5, -2.5, -2.5), 6, 6)
+            p.setPen(QPen(QColor(AVIATION["bezel_hi"]), 1))
+            p.drawRoundedRect(r.adjusted(5, 5, -5, -5), 4, 4)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+
+class LiveTranscriptTitle(QWidget):
+    """The panel's title bar, in the theme's style. Dragging it moves the panel (Qt's own docking: double-click
+    docks or floats it); its two buttons float/dock and hide."""
+    BUTTONS = ("float", "close")
+
+    def __init__(self, dock):
+        super().__init__(dock)
+        self.dock = dock
+        self.hover = None
+        self.setMouseTracking(True)
+        self.status = ""
+
+    def sizeHint(self):
+        return QSize(200, self.bar_height())
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def bar_height(self):
+        return int(26 * THEME.scale) + 4
+
+    def button_rects(self):
+        h = self.height()
+        size = h - 6
+        x = self.width() - 4 - size
+        out = {}
+        for b in reversed(self.BUTTONS):
+            out[b] = QRectF(x, 3, size, size)
+            x -= size + 4
+        return out
+
+    def button_at(self, pos):
+        for b, rect in self.button_rects().items():
+            if rect.contains(pos):
+                return b
+        return None
+
+    def mouseMoveEvent(self, event):
+        b = self.button_at(event.position())
+        if b != self.hover:
+            self.hover = b
+            self.setToolTip({"float": "Dock in the main window" if self.dock.isFloating() else
+                             "Float as its own window", "close": "Hide (View → Live Transcript shows it again)"}
+                            .get(b, ""))
+            self.update()
+        event.ignore()
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+
+    def mousePressEvent(self, event):
+        if self.button_at(event.position()) is not None:
+            event.accept()
+            return
+        event.ignore()                     # the dock widget moves the panel
+
+    def mouseReleaseEvent(self, event):
+        b = self.button_at(event.position())
+        if b is None:
+            event.ignore()
+            return
+        event.accept()
+        m = self.dock.monitor
+        if b == "close":
+            m.show_live_transcript(False)
+        elif self.dock.isFloating():
+            m.attach_dock(self.dock)
+        else:
+            m.detach_dock(self.dock)
+
+    def mouseDoubleClickEvent(self, event):
+        event.ignore()
+
+    def contextMenuEvent(self, event):
+        self.dock.monitor.live_transcript_menu(event.globalPos())
+
+    def paintEvent(self, event):
+        look = live_transcript_look(THEME.mode)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect())
+        h = r.height()
+        view = self.dock.view
+        font = view.font_for(h * 0.52, True, look["title_font"])
+        p.setFont(font)
+        fm = QFontMetricsF(font)
+        decor = look["decor"]
+        title = LIVE_TRANSCRIPT_TITLE
+        if look["style"] == "crt":
+            title = f"> {title}"
+        if decor == "elbow":                       # LCARS: black, an orange elbow and a rounded bar
+            p.fillRect(r, QColor(LCARS["black"]))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(look["accent"]))
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(0, 2, 60, h - 2), (h - 2) / 2, (h - 2) / 2)
+            p.drawPath(path)
+            p.drawRect(QRectF(0, h / 2, 10, h / 2))
+            tw = fm.horizontalAdvance(title) + 16
+            p.drawRoundedRect(QRectF(64, 2, max(0.0, r.width() - 64 - self.buttons_width() - 8 - tw - 6), h - 2), 4, 4)
+            p.setPen(QColor(look["accent"]))
+            p.drawText(QRectF(r.width() - self.buttons_width() - 8 - tw, 0, tw, h),
+                       Qt.AlignmentFlag.AlignCenter, title)
+        else:
+            bg = {"case": LCD["case"], "plate": field_palette(THEME.mode)["plate_dark"], "wood": VINTAGE["wood_dark"],
+                  "bezel_plain": AVIATION["bezel"], "glass": NIXIE["base"]}.get(decor, look["bg"])
+            p.fillRect(r, QColor(bg))
+            ink = {"case": LCD["light"], "plate": field_palette(THEME.mode)["khaki_hi"], "wood": VINTAGE["brass"],
+                   "bezel_plain": AVIATION["white"], "glass": NIXIE["orange"]}.get(decor, look["accent"])
+            if decor == "stripe":
+                p.fillRect(QRectF(0, h - 2, r.width(), 2), QColor(look["accent"]))
+                ink = look["text"]
+            elif decor in ("bezel", "glow", "brackets", "grid"):
+                p.fillRect(QRectF(0, h - 1.5, r.width(), 1.5), QColor(look["line"]))
+            p.setPen(QColor(ink))
+            p.drawText(QRectF(10, 0, r.width() - 20, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       title)
+        # status: receiving / transcribing, left of the buttons
+        if self.status:
+            sfont = view.font_for(h * 0.42, False, look["title_font"])
+            p.setFont(sfont)
+            sw = QFontMetricsF(sfont).horizontalAdvance(self.status) + 10
+            x = r.width() - self.buttons_width() - 8 - sw
+            if decor == "elbow":
+                x = 70
+            ink = look["on_accent"] if decor == "elbow" else look["dim"]
+            p.setPen(QColor(ink))
+            p.drawText(QRectF(x, 0, sw, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.status)
+        # buttons
+        for b, rect in self.button_rects().items():
+            hot = b == self.hover
+            fill = look["accent"] if decor != "elbow" else LCARS["lilac"]
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(self.alpha(fill, 255 if hot else 120))
+            p.drawRoundedRect(rect, 4, 4)
+            p.setPen(QPen(QColor(look["on_accent"]), 1.6))
+            c = rect.center()
+            s = rect.width() * 0.22
+            if b == "close":
+                p.drawLine(QPointF(c.x() - s, c.y() - s), QPointF(c.x() + s, c.y() + s))
+                p.drawLine(QPointF(c.x() - s, c.y() + s), QPointF(c.x() + s, c.y() - s))
+            else:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                if self.dock.isFloating():          # dock: a box with a bar along its foot
+                    p.drawRect(QRectF(c.x() - s, c.y() - s, 2 * s, 2 * s))
+                    p.drawLine(QPointF(c.x() - s, c.y() + s * 0.4), QPointF(c.x() + s, c.y() + s * 0.4))
+                else:                               # float: two overlapping windows
+                    p.drawRect(QRectF(c.x() - s, c.y() - s * 0.4, s * 1.4, s * 1.4))
+                    p.drawRect(QRectF(c.x() - s * 0.4, c.y() - s, s * 1.4, s * 1.4))
+        p.end()
+
+    def buttons_width(self):
+        size = self.height() - 6
+        return len(self.BUTTONS) * (size + 4)
+
+    @staticmethod
+    def alpha(colour, a):
+        c = QColor(colour)
+        c.setAlpha(a)
+        return c
+
+
+class LiveTranscriptDock(QDockWidget):
+    """View → Live Transcript: a panel like LIVE MONITOR that can also float as its own window. Floating, it has
+    no window frame, can stay on top of other programs, be partly see-through and let clicks pass through."""
+
+    def __init__(self, monitor):
+        super().__init__(LIVE_TRANSCRIPT_TITLE, monitor)
+        self.monitor = monitor
+        self.setObjectName("dockTranscript")
+        self.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
+                         | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+                         | QDockWidget.DockWidgetFeature.DockWidgetClosable)
+        self.view = LiveTranscriptView(monitor)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.view, 1)
+        self.grip = QSizeGrip(body)              # floating without a window frame: resize from the corner
+        self.grip.setFixedSize(14, 14)
+        grip_row = QHBoxLayout()
+        grip_row.setContentsMargins(0, 0, 0, 0)
+        grip_row.addStretch(1)
+        grip_row.addWidget(self.grip)
+        self.grip_row = QWidget()
+        self.grip_row.setLayout(grip_row)
+        self.grip_row.setFixedHeight(14)
+        set_css(self.grip_row, "background:transparent;")
+        lay.addWidget(self.grip_row)
+        self.setWidget(body)
+        self.title = LiveTranscriptTitle(self)
+        self.setTitleBarWidget(self.title)
+        self.status_timer = QTimer(self)
+        self.status_timer.setInterval(500)
+        self.status_timer.timeout.connect(self.update_status)
+        self.topLevelChanged.connect(lambda floating: QTimer.singleShot(0, self.apply_window_flags))
+        self.visibilityChanged.connect(self.visibility_changed)
+        self.grip_row.setVisible(False)
+
+    def visibility_changed(self, visible):
+        if visible:
+            self.status_timer.start()
+            self.update_status()
+        else:
+            self.status_timer.stop()
+
+    def update_status(self):
+        m = self.monitor
+        text = ""
+        t = getattr(m, "transcriber", None)
+        try:
+            if t is not None and t.inflight:
+                text = "● transcribing…"
+            if getattr(m, "lcars_frame", None) is not None and m.lcars_frame.link_state() == "RECEIVING":
+                text = "● RECEIVING"
+        except (AttributeError, RuntimeError, TypeError, IndexError):
+            pass
+        if text != self.title.status:
+            self.title.status = text
+            self.title.update()
+
+    def apply_window_flags(self):
+        """Floating: frameless, on top and see-through as set; docked: an ordinary panel."""
+        floating = self.isFloating()
+        self.grip_row.setVisible(floating)
+        if not floating:
+            self.setWindowOpacity(1.0)
+            self.title.update()
+            return
+        s = self.monitor.settings
+        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        if live_transcript_option(s, "on_top"):
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        if live_transcript_option(s, "click_through"):
+            flags |= Qt.WindowType.WindowTransparentForInput
+        if self.windowFlags() != flags:
+            visible = self.isVisible()
+            self.setWindowFlags(flags)
+            if visible:
+                self.show()
+        self.setWindowOpacity(live_transcript_option(s, "opacity") / 100)
+        self.title.update()
+
+    def restyle(self):
+        self.view.restyle()
+        self.title.setFixedHeight(self.title.bar_height())
+        self.title.update()
+
+
+# ---- AI assistant and unsure words (v1.2.14) ---------------------------------------------------------------
+# Unsure words: the speech engine's own confidence for each word (kept with the word times since 1.2.14);
+# words it was less sure of than the setting are underlined in the Transcription window and dimmed in the
+# Live Transcript. No AI model needed.
+# The AI assistant (off to begin with) writes incident summaries, a summary of each finished day for the
+# daily report, and suggests corrections to a transcript. It runs on this PC through Ollama, or (opt-in)
+# in the cloud through Anthropic's Claude API. Transcripts are never replaced without you: a suggestion is
+# shown beside the original, and what the assistant wrote is kept in ~/SDS100Monitor/ai/.
+AI_DIR = DATA_DIR / "ai"
+AI_DEFAULTS = {
+    "backend": "off",                         # off, ollama, claude
+    "ollama_url": "http://127.0.0.1:11434",
+    "ollama_model": "llama3.2:3b",
+    "claude_model": "claude-haiku-5-5",
+    "claude_key": "",
+    "daily": True,                            # a summary of each finished day, in the daily report
+    "timeout": 240,                           # seconds for one answer (a laptop CPU is slow)
+    "unsure": True,                           # mark the words the speech engine was unsure of
+    "unsure_below": 50,                       # % sure
+}
+AI_BACKENDS = [("off", "Off"), ("ollama", "On this PC (Ollama)"), ("claude", "Cloud: Claude (Anthropic)")]
+CLAUDE_URL = "https://api.anthropic.com/v1/messages"
+OLLAMA_INSTALL = "curl -fsSL https://ollama.com/install.sh | sh"
+
+
+class AiError(Exception):
+    pass
+
+
+def ai_option(settings, key):
+    default = AI_DEFAULTS[key]
+    try:
+        value = settings.value("ai/" + key, default)
+    except Exception:
+        return default
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else str(value).lower() == "true"
+    if isinstance(default, int):
+        limits = {"timeout": (20, 1800), "unsure_below": (5, 95)}[key]
+        return max(limits[0], min(limits[1], int_or(value, default)))
+    value = str(value if value is not None else "").strip()
+    if key == "backend" and value not in dict(AI_BACKENDS):
+        return "off"
+    return value or (default if key != "claude_key" else "")
+
+
+def ai_options(settings):
+    return {k: ai_option(settings, k) for k in AI_DEFAULTS}
+
+
+def ai_model_label(opts):
+    if opts["backend"] == "ollama":
+        return f"{opts['ollama_model']} on this PC"
+    if opts["backend"] == "claude":
+        return f"{opts['claude_model']} (Claude, cloud)"
+    return ""
+
+
+def _http_json(url, body=None, headers=None, timeout=30):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET",
+                                 headers=dict({"Content-Type": "application/json"}, **(headers or {})))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace") or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode("utf-8", "replace"))
+            message = (detail.get("error") or {}).get("message") if isinstance(detail.get("error"), dict) \
+                else detail.get("error")
+        except Exception:
+            message = None
+        raise AiError(f"{exc.code} {message or exc.reason}") from None
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise AiError(f"no answer from {urlparse(url).netloc or url} ({reason})") from None
+    except ValueError:
+        raise AiError("the answer wasn't understood") from None
+
+
+def ai_request(opts, system, prompt, max_tokens=700, post=None):
+    """The assistant's answer (text) to one prompt. Raises AiError with a plain reason."""
+    post = post or _http_json
+    backend = opts["backend"]
+    if backend == "ollama":
+        url = opts["ollama_url"].rstrip("/") + "/api/chat"
+        body = {"model": opts["ollama_model"], "stream": False,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                "options": {"temperature": 0.2, "num_predict": max_tokens}}
+        try:
+            reply = post(url, body, None, opts["timeout"])
+        except AiError as exc:
+            if "no answer" in str(exc):
+                raise AiError(f"Ollama isn't running at {opts['ollama_url']} (install it, or start it with "
+                              "'ollama serve')") from None
+            if "not found" in str(exc).lower():
+                raise AiError(f"the model {opts['ollama_model']} isn't downloaded: press DOWNLOAD MODEL in "
+                              "Settings → AI assistant") from None
+            raise
+        text = ((reply or {}).get("message") or {}).get("content", "")
+    elif backend == "claude":
+        if not opts["claude_key"]:
+            raise AiError("no Claude API key in Settings → AI assistant")
+        body = {"model": opts["claude_model"], "max_tokens": max_tokens, "system": system,
+                "messages": [{"role": "user", "content": prompt}]}
+        reply = post(CLAUDE_URL, body, {"x-api-key": opts["claude_key"], "anthropic-version": "2023-06-01"},
+                     opts["timeout"])
+        text = "".join(b.get("text", "") for b in (reply or {}).get("content", []) if b.get("type") == "text")
+    else:
+        raise AiError("the AI assistant is off (Tools → Settings… → Transcription → AI assistant)")
+    text = clean_ai_text(text)
+    if not text:
+        raise AiError("the answer was empty")
+    return text
+
+
+def clean_ai_text(text):
+    """Plain text: no markdown emphasis or headings, no 'Here is…' preamble, no surrounding quotes."""
+    text = str(text or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()     # reasoning models
+    text = re.sub(r"^(here is|here's|sure[,!]?)[^\n:]*:\s*", "", text, flags=re.I)
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"^#+\s*", "", text, flags=re.M)
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'“”":
+        text = text[1:-1].strip()
+    return text.strip(" \"“”")
+
+
+def ollama_models(url, get=None):
+    reply = (get or _http_json)(url.rstrip("/") + "/api/tags", None, None, 10)
+    return [m.get("name", "") for m in (reply or {}).get("models", []) if m.get("name")]
+
+
+def ollama_has(models, model):
+    model = model.strip()
+    return any(m == model or m == model + ":latest" or m.split(":")[0] == model for m in models)
+
+
+def ollama_pull(url, model, timeout=3600, post=None):
+    reply = (post or _http_json)(url.rstrip("/") + "/api/pull", {"model": model, "stream": False}, None,
+                                 timeout)
+    status = str((reply or {}).get("status", ""))
+    if status != "success":
+        raise AiError(status or "the download didn't finish")
+    return True
+
+
+# ---- prompts ---------------------------------------------------------------------------------------------
+AI_SYSTEM = ("You help someone who listens to a police, fire and EMS radio scanner. You only use what is in "
+             "the text you are given: never invent units, places, times, injuries or outcomes. Radio "
+             "transcripts are made by a speech engine and contain mistakes; when something is unclear, say so "
+             "briefly instead of guessing. Answer in plain text without markdown, headings or bullet points.")
+
+
+def incident_prompt(inc, unit_title=uid_label):
+    s = inc["summary"]
+    names = [unit_title(u) for u in inc["units"]]
+    lines = [f"Incident: {s['headline']}",
+             f"Type worked out by rules: {INCIDENT_TYPE_LABELS.get(s['type'], s['type'])}",
+             f"Time: {inc['start']:%Y-%m-%d %H:%M:%S} to {inc['end']:%H:%M:%S}",
+             f"Units: {', '.join(names) or 'none identified'}"]
+    if inc.get("note"):
+        lines.append(f"Listener's note: {inc['note']}")
+    lines.append("Calls (time, talkgroup or channel, units, what was said):")
+    for r in inc["members"][:80]:
+        units = ", ".join(unit_title(u) for u in r["units"]) or "-"
+        said = said_text(r, unit_title, " / ") or "(not transcribed)"
+        lines.append(f"{r['start']:%H:%M:%S} [{r['label']}] ({units}): {said[:600]}")
+    return ("Write a short summary of this incident in 2 to 4 sentences: what happened, where, which units "
+            "responded and what they did, and how it ended if the calls say so.\n\n" + "\n".join(lines))
+
+
+def day_prompt(data):
+    title, text = daily_summary_text(data)
+    lines = [title, text]
+    incidents = data.get("incidents") or []
+    if incidents:
+        lines.append("Incidents (headline):")
+        for inc in incidents[:25]:
+            head = (inc.get("summary") or {}).get("headline") or inc.get("headline") or ""
+            when = inc["start"].strftime("%H:%M") if hasattr(inc.get("start"), "strftime") else ""
+            lines.append(f"{when} {head}".strip())
+    return ("Write a summary of this day on the scanner in one paragraph of 3 to 6 sentences, for someone "
+            "who wasn't listening: how busy it was compared with normal, the notable incidents, and anything "
+            "unusual. Use only these figures and headlines.\n\n" + "\n".join(lines))
+
+
+SPOKEN_NUMBERS = dict(NUMBER_WORDS, **TENS_WORDS)       # the call-sign words (niner, oh) and the tens
+_NUM = r"(?:" + "|".join(sorted(SPOKEN_NUMBERS, key=len, reverse=True)) + r"|\d{1,4})"
+
+
+def number_value(tokens):
+    """'one two' → '12', 'twelve' → '12', 'twenty one' → '21', '4' → '4'; None if it isn't a number."""
+    vals = []
+    for t in tokens:
+        t = t.lower()
+        if t.isdigit():
+            vals.append((int(t), len(t)))
+        elif t in SPOKEN_NUMBERS:
+            vals.append((SPOKEN_NUMBERS[t], 1 if SPOKEN_NUMBERS[t] < 10 else 2))
+        else:
+            return None
+    if not vals:
+        return None
+    if len(vals) > 1 and all(v < 10 and d == 1 for v, d in vals):
+        return "".join(str(v) for v, _d in vals)              # said digit by digit: one two → 12
+    if len(vals) == 2 and vals[0][0] % 10 == 0 and 20 <= vals[0][0] <= 90 and vals[1][0] < 10:
+        return str(vals[0][0] + vals[1][0])                   # twenty one → 21
+    if len(vals) == 1:
+        return str(vals[0][0])
+    return None
+
+
+def local_corrections(text, names, vocabulary, unsure=()):
+    """[(heard, meant, why)] the Monitor finds itself, without an AI model: call signs said in words that are
+    one of your unit names ('engine twelve' → 'Engine 12'), and words close to a vocabulary word or name
+    ('Pleasantberg' → 'Pleasantburg'). Unsure words get a looser match."""
+    fixes, seen = [], set()
+
+    def add(heard, meant, why):
+        if heard and meant and heard != meant and heard.lower() not in seen:
+            seen.add(heard.lower())
+            fixes.append((heard, meant, why))
+
+    calls = {}
+    for name in names:
+        m = re.match(r"^\s*([A-Za-z][A-Za-z ]*?)\s+(\d{1,4})\s*$", str(name))
+        if m:
+            calls[f"{m.group(1).lower()} {int(m.group(2))}"] = name.strip()
+    if calls:
+        for m in re.finditer(r"\b([A-Za-z]+)((?:[\s-]+" + _NUM + r")+)\b", text):
+            word, nums = m.group(1), re.split(r"[\s-]+", m.group(2).strip())
+            for n in range(len(nums), 0, -1):             # the longest number that is a known call sign
+                value = number_value(nums[:n])
+                if value is None:
+                    continue
+                key = f"{word.lower()} {int(value)}"
+                if key in calls:
+                    heard = re.match(r"[A-Za-z]+(?:[\s-]+" + _NUM + r"){%d}" % n, m.group(0)).group(0)
+                    if heard != calls[key]:
+                        add(heard, calls[key], f"unit name {calls[key]}")
+                    break
+    terms = {}
+    for term in list(vocabulary) + [w for n in names for w in str(n).split() if not w.isdigit()]:
+        term = str(term).strip()
+        if len(term) >= 5 and re.fullmatch(r"[A-Za-z][A-Za-z' -]*", term):
+            terms.setdefault(term.lower(), term)
+    if terms:
+        import difflib
+        keys = list(terms)
+        unsure = {u.lower() for u in unsure}
+        words = re.findall(r"[A-Za-z][A-Za-z']+", text)
+        grams = words + [f"{a} {b}" for a, b in zip(words, words[1:])]
+        for gram in grams:
+            low = gram.lower()
+            if len(low) < 5 or low in terms:
+                continue
+            loose = any(part in unsure for part in low.split())
+            match = difflib.get_close_matches(low, keys, n=1, cutoff=0.75 if loose else 0.86)
+            if match and (" " in match[0]) == (" " in low):
+                add(gram, terms[match[0]], f"close to {terms[match[0]]}")
+    return fixes
+
+
+def parse_corrections(reply, text):
+    """The model's 'heard => meant' lines, kept only where `heard` is in the transcript."""
+    pairs = []
+    if not reply or reply.strip().upper().startswith("NONE"):
+        return pairs
+    for line in str(reply).splitlines():
+        m = re.match(r"^\s*(?:[-*\d.)]+\s*)?[\"'“]?(.+?)[\"'”]?\s*(?:=>|->|→)\s*[\"'“]?(.+?)[\"'”]?\s*$", line)
+        if not m:
+            continue
+        heard, meant = m.group(1).strip(), m.group(2).strip().rstrip(".")
+        if not heard or not meant or heard.lower() == meant.lower() or len(heard) > 60 or len(meant) > 80:
+            continue
+        if not re.search(r"(?<![\w-])" + re.escape(heard) + r"(?![\w-])", text, re.I):
+            continue
+        pairs.append((heard, meant, "AI"))
+        if len(pairs) >= 15:
+            break
+    return pairs
+
+
+def apply_corrections(text, fixes):
+    for heard, meant, _why in fixes:
+        text = re.sub(r"(?<![\w-])" + re.escape(heard) + r"(?![\w-])", lambda _m, s=meant: s, text, flags=re.I)
+    return text
+
+
+def correction_prompt(text, where, names, vocabulary, codes=(), unsure=()):
+    """v1.2.15: the model lists corrections as 'heard => meant' lines (a small model does this far more
+    readily than rewriting the whole transcript), and is told which words the speech engine was unsure of."""
+    hints = []
+    if where:
+        hints.append(f"Channel: {where}")
+    if names:
+        hints.append("Unit and radio names used here: " + ", ".join(sorted(set(names))[:80]))
+    if vocabulary:
+        hints.append("Other words used here (streets, places, agencies): " + ", ".join(vocabulary[:80]))
+    if codes:
+        hints.append("Ten codes used here: " + ", ".join(list(codes)[:60]))
+    if unsure:
+        hints.append("The speech engine was unsure of these words, so check them first: " + ", ".join(unsure))
+    return ("Below is a speech engine's transcript of one police, fire or EMS radio call. Find the words it "
+            "probably misheard. Typical mistakes: unit call signs and numbers written as words, street and "
+            "place names, ten codes, and sound-alike words (for example 'on seen' for 'on scene', 'in route' "
+            "for 'en route'). Use the names and words listed below when one fits.\n"
+            "Reply with one line per correction, exactly like this:\nheard words => correct words\n"
+            "Do not rewrite the transcript and do not explain. If nothing was misheard, reply: NONE\n\n"
+            + "\n".join(hints) + f"\n\nTranscript:\n{text}")
+
+def ai_vocabulary(settings):
+    raw = str(settings.value("transcribe/vocabulary", "") or "")
+    return [w.strip() for w in re.split(r"[,\n;]+", raw) if w.strip()]
+
+
+# ---- storage ---------------------------------------------------------------------------------------------
+AI_LOCK = threading.Lock()
+
+
+def _ai_file(name):
+    return AI_DIR / name
+
+
+def ai_load(name):
+    try:
+        data = json.loads(_ai_file(name).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ai_store(name, key, value):
+    with AI_LOCK:
+        data = ai_load(name)
+        data[key] = value
+        path = _ai_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def incident_ai_key(inc):
+    first = inc["members"][0] if inc.get("members") else {}
+    return f"{inc['start']:%Y-%m-%d %H:%M:%S}|{first.get('label', '')}"
+
+
+def incident_ai_summary(inc):
+    return ai_load("incident_summaries.json").get(incident_ai_key(inc))
+
+
+def day_ai_summary(day):
+    return ai_load("daily_summaries.json").get(day)
+
+
+# ---- unsure words ----------------------------------------------------------------------------------------
+def _norm_word(text):
+    return re.sub(r"[^\w'-]", "", str(text).lower())
+
+
+def transcript_words(tr):
+    """The word times (with how sure the engine was, from 1.2.14) of one transcript row, or []."""
+    if not tr or len(tr) < len(TRANSCRIPT_HEADERS) or not tr[8] or str(tr[9]).endswith("(corrected)"):
+        return []
+    sd = _speaker_day(tr[0][:10])
+    return (sd.words.get(tr[7]) or []) if sd is not None else []
+
+
+def unsure_spans(text, words, below=0.5):
+    """[(start, length, sure)] in `text` of the words the engine was less than `below` sure of. Words are
+    found in order, so a word said twice is only marked where it was unsure."""
+    out, pos = [], 0
+    for w in words or []:
+        if len(w) < 4:
+            continue
+        token = str(w[2]).strip()
+        if not token:
+            continue
+        at = text.find(token, pos)
+        if at < 0:
+            continue
+        pos = at + len(token)
+        try:
+            sure = float(w[3])
+        except (TypeError, ValueError):
+            continue
+        if sure < below:
+            core = token.strip(".,!?;:\"'")
+            off = token.find(core) if core else 0
+            out.append((at + max(0, off), len(core) or len(token), sure))
+    return out
+
+
+def unsure_word_set(tr, below=0.5):
+    """Normalised words the engine was unsure of on one call (and never sure of elsewhere in it)."""
+    words = transcript_words(tr)
+    unsure, sure = set(), set()
+    for w in words:
+        if len(w) < 4:
+            continue
+        key = _norm_word(w[2])
+        if not key:
+            continue
+        try:
+            (unsure if float(w[3]) < below else sure).add(key)
+        except (TypeError, ValueError):
+            continue
+    return unsure - sure
+
+
+def unsure_settings(settings):
+    """(on, below as 0..1)."""
+    return ai_option(settings, "unsure"), ai_option(settings, "unsure_below") / 100
+
+
+# ---- running requests --------------------------------------------------------------------------------------
+class AiAssistant(QObject):
+    """One request at a time, in a background thread (a laptop runs one model at a time). Answers come back
+    to the main thread through `finished(job, text, error)`."""
+    finished = pyqtSignal(object, object, object)
+    busy_changed = pyqtSignal(bool)
+
+    def __init__(self, monitor):
+        super().__init__(monitor)
+        self.monitor = monitor
+        self.jobs = queue.Queue()
+        self.busy = False
+        self.pending = []
+        self.thread = threading.Thread(target=self._run, name="ai-assistant", daemon=True)
+        self.thread.start()
+        self.finished.connect(self._done)
+
+    def options(self):
+        return ai_options(self.monitor.settings)
+
+    def enabled(self):
+        return self.options()["backend"] != "off"
+
+    def ask(self, kind, key, system, prompt, callback=None, max_tokens=700, opts=None):
+        """Queue a request. callback(text, error) runs in the main thread."""
+        job = {"kind": kind, "key": key, "system": system, "prompt": prompt, "callback": callback,
+               "max_tokens": max_tokens, "opts": opts or self.options()}
+        self.pending.append(job)
+        self.busy_changed.emit(True)
+        self.jobs.put(job)
+        return job
+
+    def is_pending(self, kind, key):
+        return any(j["kind"] == kind and j["key"] == key for j in self.pending)
+
+    def _run(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            text = error = None
+            try:
+                if job["kind"] == "pull":
+                    ollama_pull(job["opts"]["ollama_url"], job["prompt"])
+                    text = "ok"
+                elif job["kind"] == "models":
+                    text = ollama_models(job["opts"]["ollama_url"])
+                else:
+                    text = ai_request(job["opts"], job["system"], job["prompt"], job["max_tokens"])
+            except AiError as exc:
+                error = str(exc)
+            except Exception as exc:              # a request must never take the Monitor down
+                error = f"{type(exc).__name__}: {exc}"
+            try:
+                self.finished.emit(job, text, error)
+            except RuntimeError:                  # closing
+                return
+
+    def _done(self, job, text, error):
+        if job in self.pending:
+            self.pending.remove(job)
+        if not self.pending:
+            self.busy_changed.emit(False)
+        cb = job.get("callback")
+        if cb is not None:
+            try:
+                cb(text, error)
+            except Exception as exc:
+                self.monitor.statusBar().showMessage(f"AI assistant: {exc}", 8000)
+
+    # ---- the three jobs ------------------------------------------------------------------------------
+    def summarize_incident(self, inc, callback):
+        opts = self.options()
+        key = incident_ai_key(inc)
+
+        def done(text, error):
+            if text and not error:
+                ai_store("incident_summaries.json", key, {"text": text, "model": ai_model_label(opts),
+                                                          "made": datetime.now().strftime("%Y-%m-%d %H:%M")})
+            callback(text, error)
+        return self.ask("incident", key, AI_SYSTEM, incident_prompt(inc, self.monitor.unit_title), done,
+                        max_tokens=350, opts=opts)
+
+    def summarize_day(self, day, callback=None):
+        opts = self.options()
+        try:
+            data = make_report(self.monitor, day, data_only=True)
+        except Exception as exc:
+            if callback:
+                callback(None, f"the day couldn't be read: {exc}")
+            return None
+        if not data.get("calls"):
+            if callback:
+                callback(None, "no receptions that day")
+            return None
+
+        def done(text, error):
+            if text and not error:
+                ai_store("daily_summaries.json", day, {"text": text, "model": ai_model_label(opts),
+                                                       "made": datetime.now().strftime("%Y-%m-%d %H:%M")})
+                self.monitor.report_saver.resave_day(day)
+            elif error:
+                ai_store("daily_summaries.json", "_failed_" + day, {"error": error,
+                                                                    "made": datetime.now().strftime("%Y-%m-%d %H:%M")})
+            if callback:
+                callback(text, error)
+        return self.ask("day", day, AI_SYSTEM, day_prompt(data), done, max_tokens=450, opts=opts)
+
+    def suggest_correction(self, text, where, callback, unsure=()):
+        """v1.2.15: the corrections the Monitor finds itself (call signs said in words, words close to the
+        vocabulary), plus the assistant's 'heard => meant' list when it is on.
+        callback({"text", "changes", "note"}, error)."""
+        m = self.monitor
+        names = [e.get("name", "") for e in getattr(m.unit_names, "entries", {}).values() if e.get("name")]
+        codes = []
+        try:
+            codes = sorted({c.get("code", "") for lst in m.ten_codes.lists if lst.get("enabled", True)
+                            for c in (lst.get("codes") or []) if isinstance(c, dict) and c.get("code")},
+                           key=lambda c: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", c)])[:60]
+        except Exception:
+            codes = []
+        vocabulary = ai_vocabulary(m.settings)
+        local = local_corrections(text, names, vocabulary, unsure)
+        if not self.enabled():
+            callback({"text": apply_corrections(text, local), "changes": local,
+                      "note": "The AI assistant is off, so these are the Monitor's own checks only."}, None)
+            return None
+
+        def done(reply, error):
+            have = {h.lower() for h, _m, _w in local}
+            pairs = local + [p for p in parse_corrections(reply, text) if p[0].lower() not in have]
+            if error and not local:
+                callback(None, error)
+                return
+            callback({"text": apply_corrections(text, pairs), "changes": pairs,
+                      "note": f"The AI assistant didn't answer ({error}); these are the Monitor's own checks."
+                      if error else ""}, None)
+        return self.ask("correction", text, AI_SYSTEM,
+                        correction_prompt(text, where, names, vocabulary, codes, list(unsure)), done, max_tokens=300)
+
+    def daily_due(self, today=None):
+        """Finished days (of the last 3 with history) with no summary yet, when the daily summary is on."""
+        opts = self.options()
+        if opts["backend"] == "off" or not opts["daily"]:
+            return []
+        today = today or datetime.now().strftime("%Y-%m-%d")
+        done = ai_load("daily_summaries.json")
+        return [d for d in history_days()[-4:] if d < today and d not in done and "_failed_" + d not in done]
+
+    def tick(self):
+        """From the report saver's check: one finished day's summary at a time, when nothing else waits
+        (transcription goes first)."""
+        if self.pending:
+            return
+        t = getattr(self.monitor, "transcriber", None)
+        if t is not None and (getattr(t, "inflight", None) or getattr(t, "queue", None)):
+            return
+        due = self.daily_due()
+        if due:
+            day = due[-1]
+            self.summarize_day(day, lambda text, error, d=day: self.monitor.statusBar().showMessage(
+                f"AI summary of {d} {'written' if text else 'not written: ' + str(error)}.", 8000))
+
+
+class AiSuggestionDialog(QDialog):
+    """The assistant's suggested correction beside the original; nothing changes until USE THIS."""
+
+    def __init__(self, parent, original, suggested, model, changes=(), note=""):
+        super().__init__(parent)
+        self.setWindowTitle("Suggested correction")
+        self.resize(760, 480)
+        layout = QVBoxLayout(self)
+        head = make_label(f"Suggested by {model}. Changed words are marked. Nothing is changed until you press "
+                          "USE THIS; the original is kept in ~/SDS100Monitor/ai/.")
+        head.setWordWrap(True)
+        layout.addWidget(head)
+        if note:
+            hint = make_label(note)
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+        if changes:                                   # v1.2.15: what changed, and why
+            why = make_label("\n".join(f"• {h}  →  {m}   ({'the AI assistant' if w == 'AI' else w})"
+                                        for h, m, w in changes))
+            why.setWordWrap(True)
+            why.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(why)
+        grid = QHBoxLayout()
+        for title, html in (("Original", diff_html(original, suggested, False)),
+                            ("Suggested", diff_html(original, suggested, True))):
+            box = QVBoxLayout()
+            box.addWidget(make_label(title))
+            view = QTextBrowser()
+            view.setHtml(html)
+            big = view.font()
+            big.setPointSize(big.pointSize() + 2)
+            view.setFont(big)
+            box.addWidget(view, 1)
+            grid.addLayout(box, 1)
+        layout.addLayout(grid, 1)
+        self.same = _norm_text(original) == _norm_text(suggested)
+        if self.same:
+            layout.addWidget(make_label("Nothing to correct was found."))
+        buttons = QDialogButtonBox()
+        self.use = buttons.addButton("USE THIS", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.use.setEnabled(not self.same)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+def _norm_text(text):
+    return " ".join(str(text).split())
+
+
+def diff_html(original, suggested, after):
+    """The original (after=False) or the suggestion (after=True) with changed words marked."""
+    import difflib
+    a, b = str(original).split(), str(suggested).split()
+    words = b if after else a
+    marked = [False] * len(words)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            lo, hi = (j1, j2) if after else (i1, i2)
+            for k in range(lo, hi):
+                marked[k] = True
+    colour = "#2e9e5b" if after else "#c0392b"
+    return " ".join(f'<span style="background:{colour};color:#ffffff">{html_escape(w)}</span>' if m
+                    else html_escape(w) for w, m in zip(words, marked))
+
+
+class WindowDragger(QObject):
+    """v1.2.5: without a title bar, pressing on the menu bar's empty space moves the window; double-clicking
+    there maximizes it or puts it back."""
+
+    def __init__(self, monitor):
+        super().__init__(monitor)
+        self.monitor = monitor
+
+    def eventFilter(self, obj, event):
+        m = self.monitor
+        if not getattr(m, "frameless", False):
+            return False
+        kind = event.type()
+        if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            try:
+                if event.button() != Qt.MouseButton.LeftButton or obj.actionAt(event.position().toPoint()) is not None:
+                    return False
+            except (AttributeError, RuntimeError):
+                return False
+            if kind == QEvent.Type.MouseButtonDblClick:
+                m.showNormal() if m.isMaximized() else m.showMaximized()
+            else:
+                m.start_window_move()
+            return True
+        return False
+
+
 class Monitor(QMainWindow):
     # Re-emits every reply from whichever serial thread is current.
     scanner_output = pyqtSignal(str)
@@ -30837,6 +36977,8 @@ class Monitor(QMainWindow):
         self.close_call_window = None
         self.settings_window = None                                # v1.2.0
         self.build_ui()
+        self.lcars_frame = LcarsFrame(self)                        # v1.2.2: shown only in the LCARS theme
+        self.lcars_frame.sync()
         self.discovery = DiscoveryWindow(self)
         self.custom_search = CustomSearchWindow(self)
         self.screen_mirror = ScreenMirror(self)
@@ -30864,6 +37006,11 @@ class Monitor(QMainWindow):
         self.widget_server = WidgetServer(self)
         self.today_stats = TodayStats(self)          # v1.1.93: today's summary for the widget
         QTimer.singleShot(0, self.widget_server.start)
+        self.remote_fqk = self.remote_screen_now = self.remote_screen_at = None   # v1.2.1: phone remote
+        self.remote = RemoteServer(self)
+        if self.audio is not None:
+            self.audio.taps.append(self.remote.audio_tap)
+        QTimer.singleShot(0, self.remote.start)
         self.places_window = None
         self.antenna_test = AntennaTester(self)
         self.antenna_window = None
@@ -30887,6 +37034,8 @@ class Monitor(QMainWindow):
         self.menu_parts_timer = None
         self.keypad_layout_window = None
         self.report_saver = ReportSaver(self)
+        self.ai = AiAssistant(self)                     # v1.2.14
+        self.learning = Learning(self.settings)         # v1.2.16
         self.report_saver.saved.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.daily_report_window = None
         self.update_label = make_label("")
@@ -30903,6 +37052,13 @@ class Monitor(QMainWindow):
         self.statusBar().addPermanentWidget(self.gps_label)
         self.gps.changed.connect(self.update_gps_label)
         self.update_gps_label()
+        self.remote_label = make_label("")                                 # v1.2.1
+        self.remote_label.setTextFormat(Qt.TextFormat.RichText)
+        self.remote_label.linkActivated.connect(lambda _l: self.open_settings("remote"))
+        set_css(self.remote_label, "padding:0 6px;")
+        self.statusBar().addPermanentWidget(self.remote_label)
+        self.remote.changed.connect(self.update_remote_label)
+        self.update_remote_label()
         self.scanner_label = make_label("Scanner: not connected")
         self.statusBar().addPermanentWidget(self.scanner_label)
         self.restoreGeometry(self.settings.value("geometry", b""))
@@ -31279,12 +37435,185 @@ class Monitor(QMainWindow):
         except OSError as exc:
             self.statusBar().showMessage(f"Unit ID log save failed: {exc}", 10000)
 
+    # ---- Live Transcript panel (v1.2.12) ------------------------------------------------------------------
+    def build_live_transcript(self, view_menu):
+        """The LIVE TRANSCRIPT panel (floating and hidden to begin with) and its View → Live Transcript menu."""
+        dock = LiveTranscriptDock(self)
+        self.live_transcript = dock
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+        dock.setFloating(True)
+        dock.hide()
+        dock.dockLocationChanged.connect(lambda _area: QTimer.singleShot(0, self.install_tab_context_menus))
+        self.docks.append(dock)
+        menu = view_menu.addMenu("Live Transcript")
+        self.live_transcript_action = menu.addAction("Show Live Transcript")
+        self.live_transcript_action.setCheckable(True)
+        self.live_transcript_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.live_transcript_action.triggered.connect(lambda on: self.show_live_transcript(on))
+        dock.visibilityChanged.connect(lambda _v: self.live_transcript_action.setChecked(dock.isVisible()))
+        self.live_transcript_float = menu.addAction("Float as Its Own Window")
+        self.live_transcript_float.setCheckable(True)
+        self.live_transcript_float.triggered.connect(
+            lambda on: self.detach_dock(dock) if on else self.attach_dock(dock))
+        dock.topLevelChanged.connect(self.live_transcript_float.setChecked)
+        self.live_transcript_top = menu.addAction("Stay on Top of Other Windows")
+        self.live_transcript_top.setCheckable(True)
+        self.live_transcript_top.triggered.connect(lambda on: self.set_live_transcript_option("on_top", on))
+        self.live_transcript_through = menu.addAction("Let Clicks Through")
+        self.live_transcript_through.setCheckable(True)
+        self.live_transcript_through.setToolTip("Floating: clicks go to the window behind the panel")
+        self.live_transcript_through.triggered.connect(
+            lambda on: self.set_live_transcript_option("click_through", on))
+        menu.addSeparator()
+        menu.addAction("Clear", self.clear_live_transcript)
+        menu.addAction("Live Transcript Settings…", lambda: self.open_settings("live_transcript"))
+        menu.aboutToShow.connect(self.update_live_transcript_menu)
+        self.apply_live_transcript_shortcut()
+        QTimer.singleShot(0, dock.view.load_today)
+
+    def update_live_transcript_menu(self):
+        dock = self.live_transcript
+        self.live_transcript_action.setChecked(dock.isVisible())
+        self.live_transcript_float.setChecked(dock.isFloating())
+        self.live_transcript_top.setChecked(live_transcript_option(self.settings, "on_top"))
+        self.live_transcript_through.setChecked(live_transcript_option(self.settings, "click_through"))
+
+    def apply_live_transcript_shortcut(self):
+        text = normal_shortcut(live_transcript_option(self.settings, "shortcut"))
+        self.live_transcript_action.setShortcut(QKeySequence(text) if text else QKeySequence())
+
+    def show_live_transcript(self, on=None):
+        """Show or hide the panel (None: the other way round). Returns whether it is shown now."""
+        dock = self.live_transcript
+        on = not dock.isVisible() if on is None else bool(on)
+        if not on:
+            dock.hide()
+            return False
+        dock.show()
+        if dock.isFloating():
+            geometry = self.settings.value("floating/" + dock.objectName())
+            if geometry:
+                dock.restoreGeometry(geometry)
+            elif not getattr(dock, "placed", False):
+                self.place_live_transcript()
+            dock.placed = True
+            dock.apply_window_flags()
+        dock.raise_()
+        dock.view.update()
+        return True
+
+    def place_live_transcript(self):
+        """First time floating: a wide strip near the bottom of the screen the Monitor is on."""
+        dock = self.live_transcript
+        try:
+            area = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+            w = min(900, max(480, int(area.width() * 0.5)))
+            h = int(170 * THEME.scale)
+            dock.resize(w, h)
+            dock.move(area.x() + (area.width() - w) // 2, area.y() + area.height() - h - 60)
+        except (AttributeError, RuntimeError, TypeError):
+            dock.resize(720, 170)
+
+    def live_transcript_command(self, command):
+        """`sds100-monitor --toggle-transcript` (show / hide) from a second start, e.g. a KDE global shortcut."""
+        if command in ("toggle", "show", "hide"):
+            self.show_live_transcript(None if command == "toggle" else command == "show")
+
+    def set_live_transcript_option(self, key, value):
+        self.settings.setValue("live_transcript/" + key, ("true" if value else "false")
+                               if isinstance(LIVE_TRANSCRIPT_DEFAULTS[key], bool) else value)
+        self.apply_live_transcript_settings()
+
+    def apply_live_transcript_settings(self, _changed=None):
+        dock = getattr(self, "live_transcript", None)
+        if dock is None:
+            return
+        self.apply_live_transcript_shortcut()
+        dock.apply_window_flags()
+        dock.restyle()
+        dock.view.sync_bar()                                         # v1.2.15: lines shown may have changed
+        if live_transcript_option(self.settings, "codes") != getattr(dock.view, "codes_shown", None):
+            dock.view.codes_shown = live_transcript_option(self.settings, "codes")
+            dock.view.entries = []
+            dock.view.load_today()
+
+    def clear_live_transcript(self):
+        view = self.live_transcript.view
+        view.entries = []
+        view.back = 0
+        view.sync_bar()
+        view.update()
+
+    def live_transcript_menu(self, global_point):
+        dock = self.live_transcript
+        menu = QMenu(self)
+        if dock.isFloating():
+            menu.addAction("Dock in the Main Window", lambda: self.attach_dock(dock))
+        else:
+            menu.addAction("Float as Its Own Window", lambda: self.detach_dock(dock))
+        top = menu.addAction("Stay on Top of Other Windows")
+        top.setCheckable(True)
+        top.setChecked(live_transcript_option(self.settings, "on_top"))
+        top.triggered.connect(lambda on: self.set_live_transcript_option("on_top", on))
+        through = menu.addAction("Let Clicks Through")
+        through.setCheckable(True)
+        through.setChecked(live_transcript_option(self.settings, "click_through"))
+        through.setToolTip("Floating: clicks go to the window behind. View → Live Transcript turns it off again.")
+        through.triggered.connect(lambda on: self.set_live_transcript_option("click_through", on))
+        size = live_transcript_option(self.settings, "size")
+        menu.addAction("Larger Text", lambda: self.set_live_transcript_option("size", min(300, size + 15)))
+        menu.addAction("Smaller Text", lambda: self.set_live_transcript_option("size", max(60, size - 15)))
+        menu.addSeparator()
+        if dock.view.back:                                            # v1.2.15
+            menu.addAction("Back to the Newest Call", lambda: dock.view.scroll_by(-dock.view.back))
+        menu.addAction("Clear", self.clear_live_transcript)
+        menu.addAction("Open Transcription Window…", self.open_transcription)
+        menu.addAction("Settings…", lambda: self.open_settings("live_transcript"))
+        menu.addSeparator()
+        menu.addAction("Hide", lambda: self.show_live_transcript(False))
+        menu.exec(global_point)
+
+    def learn_correction(self, tr, before):
+        """v1.2.16: learn from a transcript you corrected (tr is the saved row), and keep it for training."""
+        learned = []
+        try:
+            learned = self.learning.learn(before, tr[8], learn_group(tr[1], tr[2], tr[3]))
+            if self.learning.option("training"):
+                save_training(tr, before)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Learning: {exc}", 6000)
+        if learned:
+            self.statusBar().showMessage("Learned: " + ", ".join(f"{h} → {m}" for h, m in learned), 8000)
+        return learned
+
+    def open_learned(self):
+        """v1.2.16: what has been learned from your corrections."""
+        parent = QApplication.activeWindow() or self
+        LearnedDialog(parent, self.learning).exec()
+
+    def ai_settings_changed(self, *_):
+        """v1.2.14: the unsure-word marks follow Settings → AI assistant."""
+        try:
+            view = self.live_transcript.view
+            view.entries = []
+            view.load_today()
+        except (AttributeError, RuntimeError):
+            pass
+        t = getattr(self, "transcription_window", None)
+        if t is not None:
+            try:
+                t.show_selected()
+            except RuntimeError:
+                pass
+
     def restore_floating_geometry(self):
         for dock in self.docks:
             if dock.isFloating():
                 geometry = self.settings.value("floating/" + dock.objectName())
                 if geometry:
                     dock.restoreGeometry(geometry)
+        if getattr(self, "live_transcript", None) is not None:
+            self.live_transcript.apply_window_flags()       # v1.2.12: frameless / on top, as saved
 
     def build_ui(self):
         root = QWidget()
@@ -31485,6 +37814,7 @@ class Monitor(QMainWindow):
         # Tools (v1.1.64): the windows used most at the top, the rest grouped in submenus.
         tools_menu = self.menuBar().addMenu("Tools")
         settings_action = tools_menu.addAction("Settings…", lambda: self.open_settings())     # v1.2.0
+        tools_menu.addAction("Phone Remote…", lambda: self.open_settings("remote"))          # v1.2.1
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
         settings_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
         tools_menu.addSeparator()
@@ -31592,24 +37922,8 @@ class Monitor(QMainWindow):
             attach_action = view_menu.addAction("Dock " + dock.windowTitle())
             attach_action.triggered.connect(
                 lambda checked=False, d=dock: self.attach_dock(d))
-        # One panel selector and two actions replace ten dock buttons.
-        dock_bar = QHBoxLayout()
-        dock_bar.setSpacing(7)
-        dock_bar.addWidget(make_label("PANEL"))
-        self.panel_choice = QComboBox()
-        self.panel_choice.addItems(["Live", "Control", "Keypad", "Info"])
-        self.panel_choice.setToolTip("Choose a panel to detach or dock")
-        dock_bar.addWidget(self.panel_choice)
-        pop = QPushButton("Detach ↗")
-        pop.setToolTip("Open the selected panel in its own window")
-        pop.clicked.connect(lambda: self.detach_dock(self.docks[self.panel_choice.currentIndex()]))
-        dock_bar.addWidget(pop)
-        put = QPushButton("Dock ↙")
-        put.setToolTip("Return the selected panel to the tab area")
-        put.clicked.connect(lambda: self.attach_dock(self.docks[self.panel_choice.currentIndex()]))
-        dock_bar.addWidget(put)
-        dock_bar.addStretch(1)
-        layout.addLayout(dock_bar)
+        self.build_live_transcript(view_menu)          # v1.2.12
+        # v1.2.9: the PANEL selector row is gone; the ◇ title-bar button, these View items and the tab menu do it.
         view_menu.addSeparator()
         screen_action = view_menu.addAction("Scanner Screen…")
         screen_action.setToolTip("A live copy of the scanner's display, with its keys")
@@ -31623,17 +37937,28 @@ class Monitor(QMainWindow):
         view_menu.addSeparator()
         reset_action = view_menu.addAction("Return all panels to tabs")
         reset_action.triggered.connect(self.reset_docks)
+        # v1.2.5: full screen (F11) and the title bar (Ctrl+Shift+T), also in Settings → Appearance.
+        view_menu.addSeparator()
+        self.fullscreen_action = view_menu.addAction("Full Screen")
+        self.fullscreen_action.setCheckable(True)
+        self.fullscreen_action.setShortcut(QKeySequence("F11"))
+        self.fullscreen_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.fullscreen_action.triggered.connect(lambda on: self.set_window_option("fullscreen", on))
+        self.titlebar_action = view_menu.addAction("Show Title Bar")
+        self.titlebar_action.setCheckable(True)
+        self.titlebar_action.setShortcut(QKeySequence("Ctrl+Shift+T"))
+        self.titlebar_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.titlebar_action.triggered.connect(lambda on: self.set_window_option("titlebar", on))
+        self.profile_menu = view_menu.addMenu("Appearance Profile")      # v1.2.7
+        self.profile_menu.aboutToShow.connect(self.build_profile_menu)
+        self.window_dragger = WindowDragger(self)
+        self.menuBar().installEventFilter(self.window_dragger)
         self.build_theme_menu(QMenu(self))        # v1.2.0: chosen in Settings → Appearance
         help_menu = self.menuBar().addMenu("Help")
         help_menu.addAction("Check for Updates…", self.check_for_updates)
         help_menu.addSeparator()
         help_menu.addAction("Project Page", lambda: open_in_browser(PROJECT_URL))
         help_menu.addAction("About SDS100 Monitor", self.show_about)
-        hint = make_label("Choose a panel, then Detach or Dock. "
-                      "View → Return all panels to tabs resets the layout.")
-        hint.setWordWrap(True)
-        set_css(hint, "color:#a5bdd2;padding:4px;")
-        layout.addWidget(hint)
         layout.addStretch(1)
         # A vertical splitter lets the user drag the boundary between statistics
         # and history; both tables retain their own independent scrollbars.
@@ -32071,6 +38396,9 @@ class Monitor(QMainWindow):
 
     def show_all_docks(self):
         for dock in self.docks:
+            if dock is getattr(self, "live_transcript", None):
+                self.show_live_transcript(True)
+                continue
             dock.show()
         QTimer.singleShot(0, self.install_tab_context_menus)
 
@@ -32080,6 +38408,8 @@ class Monitor(QMainWindow):
         geometry = self.settings.value("floating/" + dock.objectName())
         if geometry:
             dock.restoreGeometry(geometry)
+        elif dock is getattr(self, "live_transcript", None):
+            self.place_live_transcript()
         else:
             dock.resize(max(520, dock.width()), max(500, dock.height()))
         dock.raise_()
@@ -32092,24 +38422,30 @@ class Monitor(QMainWindow):
                                    dock.saveGeometry())
         dock.setFloating(False)
         dock.show()
+        if dock is getattr(self, "live_transcript", None):     # v1.2.12: under the panels, not one more tab
+            self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock, Qt.Orientation.Vertical)
+            dock.raise_()
+            QTimer.singleShot(0, self.install_tab_context_menus)
+            return
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
-        anchor = next((d for d in self.docks if d is not dock and not d.isFloating()),
-                      None)
+        anchor = next((d for d in self.docks if d is not dock and not d.isFloating()
+                       and d is not getattr(self, "live_transcript", None)), None)
         if anchor is not None:
             self.tabifyDockWidget(anchor, dock)
         dock.raise_()
         QTimer.singleShot(0, self.install_tab_context_menus)
 
     def reset_docks(self):
-        for dock in self.docks:
+        panels = [d for d in self.docks if d is not getattr(self, "live_transcript", None)]   # v1.2.12: stays put
+        for dock in panels:
             if dock.isFloating():
                 self.settings.setValue("floating/" + dock.objectName(),
                                        dock.saveGeometry())
             dock.setFloating(False)
             dock.show()
             self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
-        for other in self.docks[1:]:
-            self.tabifyDockWidget(self.docks[0], other)
+        for other in panels[1:]:
+            self.tabifyDockWidget(panels[0], other)
         self.docks[3].raise_()
         QTimer.singleShot(0, self.install_tab_context_menus)
 
@@ -32417,6 +38753,7 @@ class Monitor(QMainWindow):
         dark = system_is_dark()
         if dark != (THEME.mode == "dark"):
             apply_theme(Theme("system", THEME.accent, THEME.size, dark))
+            self.lcars_frame.sync()
             self.statusBar().showMessage(
                 f"Theme: following KDE — {'dark' if dark else 'light'}", 6000)
 
@@ -32425,21 +38762,192 @@ class Monitor(QMainWindow):
         for (group, key), action in self.theme_actions.items():
             action.setChecked(current[group] == key)
             if group == "accent":
-                action.setEnabled(THEME.mode != "night")
-                action.setToolTip("Night mode is all red" if THEME.mode == "night" else "")
+                action.setEnabled(THEME.mode not in NO_ACCENT_MODES)
+                action.setToolTip("Night mode is all red" if THEME.mode == "night" else
+                                  f"{THEME_MODES[THEME.mode]} has its own colours"
+                                  if THEME.mode in NO_ACCENT_MODES else "")
 
     def set_theme_option(self, group, key):
         values = {"mode": THEME.choice, "accent": THEME.accent, "size": THEME.size}
         values[group] = key
         self.settings.setValue(f"theme/{group}", key)
         apply_theme(Theme(values["mode"], values["accent"], values["size"], system_is_dark()))
+        self.lcars_frame.sync()                    # v1.2.2: the frame, after the colours
         self.update_theme_menu()
         name = THEME_MODES[THEME.choice]
         if THEME.choice == "system":
             name += f" — {'dark' if THEME.mode == 'dark' else 'light'} now"
-        accent = "" if THEME.mode == "night" else f", {THEME_ACCENTS[THEME.accent][0]} accent"
+        accent = "" if THEME.mode in NO_ACCENT_MODES else f", {THEME_ACCENTS[THEME.accent][0]} accent"
         self.statusBar().showMessage(
             f"Theme: {name}{accent}, {TEXT_SIZES[THEME.size][0].lower()} text", 6000)
+
+    # ---- Window: full screen and title bar (v1.2.5) -------------------------------------------------------
+    def window_option(self, key):
+        default = {"fullscreen": "false", "titlebar": "true"}[key]
+        value = self.settings.value(f"window/{key}", default)
+        if isinstance(value, bool):
+            return value
+        return str(value if isinstance(value, str) else default).lower() == "true"
+
+    def set_window_option(self, key, on):
+        self.settings.setValue(f"window/{key}", "true" if on else "false")
+        self.apply_window_options()
+
+    def apply_window_options(self):
+        """Full screen and the title bar, as set in View or Settings → Appearance."""
+        full, titlebar = self.window_option("fullscreen"), self.window_option("titlebar")
+        frameless = not titlebar
+        changed = frameless != getattr(self, "frameless", False)
+        if changed:
+            # Changing a window flag hides the window; it is shown again below.
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, frameless)
+            self.frameless = frameless
+        if full:
+            self.showFullScreen()
+        elif getattr(self, "was_full_screen", False) or self.isFullScreen() is True:
+            self.showNormal()
+        elif changed:
+            self.show()
+        self.was_full_screen = full
+        for action, on in ((getattr(self, "fullscreen_action", None), full),
+                           (getattr(self, "titlebar_action", None), titlebar)):
+            if action is not None:
+                action.setChecked(on)
+        if full:
+            self.statusBar().showMessage("Full screen: F11 (View → Full Screen) goes back.", 8000)
+        elif frameless and changed:
+            self.statusBar().showMessage("No title bar: drag the menu bar's empty space to move the window, the "
+                                         "corner grip to resize; Ctrl+Shift+T brings the title bar back.", 12000)
+
+    # ---- Appearance profiles (v1.2.7) ----------------------------------------------------------------------
+    def appearance_now(self):
+        """Every appearance setting as it is now, as text (what a profile keeps)."""
+        def text(key, default):
+            v = self.settings.value(key, default)
+            if isinstance(v, bool):
+                return "true" if v else "false"
+            return v if isinstance(v, str) else default
+        return {"theme/mode": THEME.choice, "theme/accent": THEME.accent, "theme/size": THEME.size,
+                "theme/scanlines": text("theme/scanlines", "true"),
+                "window/fullscreen": "true" if self.window_option("fullscreen") else "false",
+                "window/titlebar": "true" if self.window_option("titlebar") else "false",
+                "font/family": text("font/family", ""), "font/mono": text("font/mono", "")}
+
+    def appearance_profiles(self):
+        raw = self.settings.value("appearance/profiles", "")
+        try:
+            data = json.loads(raw) if isinstance(raw, str) and raw else {}
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): {key: str(v[key]) for key in APPEARANCE_KEYS if key in v}
+                for k, v in data.items() if isinstance(v, dict)}
+
+    def write_appearance_profiles(self, profiles):
+        self.settings.setValue("appearance/profiles", json.dumps(profiles, sort_keys=True))
+
+    def save_appearance_profile(self, name, values=None):
+        name = name.strip()
+        if not name:
+            return False
+        profiles = self.appearance_profiles()
+        profiles[name] = {k: str(v) for k, v in (values or self.appearance_now()).items() if k in APPEARANCE_KEYS}
+        self.write_appearance_profiles(profiles)
+        self.settings.setValue("appearance/current", name)
+        self.statusBar().showMessage(f"Appearance profile saved: {name}", 5000)
+        return True
+
+    def delete_appearance_profile(self, name):
+        profiles = self.appearance_profiles()
+        if profiles.pop(name, None) is None:
+            return False
+        self.write_appearance_profiles(profiles)
+        if self.settings.value("appearance/current", "") == name:
+            self.settings.setValue("appearance/current", "")
+        return True
+
+    def load_appearance_profile(self, name):
+        """Use a saved profile: theme, accent, text size, scanlines, full screen, title bar and fonts."""
+        profile = self.appearance_profiles().get(name)
+        if profile is None:
+            return None
+        values = dict(self.appearance_now(), **profile)
+        if values["theme/mode"] not in THEME_MODES:
+            values["theme/mode"] = "dark"
+        if values["theme/accent"] not in THEME_ACCENTS:
+            values["theme/accent"] = "blue"
+        if values["theme/size"] not in TEXT_SIZES:
+            values["theme/size"] = "normal"
+        for key, value in values.items():
+            self.settings.setValue(key, value)
+        self.settings.setValue("appearance/current", name)
+        apply_fonts(self.settings)
+        apply_theme(Theme(values["theme/mode"], values["theme/accent"], values["theme/size"], system_is_dark()))
+        self.lcars_frame.sync()
+        self.update_theme_menu()
+        self.apply_window_options()
+        self.statusBar().showMessage(f"Appearance profile: {name}", 5000)
+        return values
+
+    def build_profile_menu(self):
+        """View → Appearance Profile: the saved profiles (the one in use ticked), and Save Current As…."""
+        menu = self.profile_menu
+        menu.clear()
+        current = self.settings.value("appearance/current", "")
+        profiles = self.appearance_profiles()
+        for name in sorted(profiles, key=str.lower):
+            action = menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(name == current and profiles[name] == {k: v for k, v in self.appearance_now().items()
+                                                                       if k in profiles[name]})
+            action.triggered.connect(lambda _=False, n=name: self.load_appearance_profile(n))
+        if not profiles:
+            empty = menu.addAction("No saved profiles yet")
+            empty.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Save Current Appearance As…").triggered.connect(self.ask_save_appearance_profile)
+        menu.addAction("Appearance Settings…").triggered.connect(lambda: self.open_settings("appearance"))
+
+    def ask_save_appearance_profile(self, parent=None, values=None):
+        parent = parent or self
+        name, ok = QInputDialog.getText(parent, "Save Appearance Profile",
+                                        "Profile name (for example Night desk, Big screen, Daytime):",
+                                        text=self.settings.value("appearance/current", "") or "")
+        name = (name or "").strip()
+        if not ok or not name:
+            return None
+        if name in self.appearance_profiles() and QMessageBox.question(
+                parent, "Save Appearance Profile", f"Replace the profile “{name}”?") != QMessageBox.StandardButton.Yes:
+            return None
+        self.save_appearance_profile(name, values)
+        return name
+
+    def apply_fonts_now(self):
+        """v1.2.6: the fonts chosen in Settings → Appearance, applied to every open window."""
+        apply_fonts(self.settings)
+        apply_theme(THEME)                        # stylesheets again, so every widget takes the new font
+        self.lcars_frame.sync()
+        if hasattr(self, "screen_mirror"):
+            try:
+                self.screen_mirror.update()
+            except (AttributeError, RuntimeError):
+                pass
+
+    def start_window_move(self):
+        """Move the window with the mouse (used without a title bar)."""
+        handle = self.windowHandle()
+        if handle is not None and not self.isFullScreen():
+            handle.startSystemMove()
+
+    def resizeEvent(self, event):
+        # v1.2.2: the LCARS frame covers the whole window, behind the docks.
+        super().resizeEvent(event)
+        frame = getattr(self, "lcars_frame", None)
+        if frame is not None and THEME.mode in FRAME_MODES:
+            frame.setGeometry(0, 0, self.width(), self.height())
+            if frame.scanlines is not None and frame.scanlines.isVisible():
+                frame.scanlines.setGeometry(0, 0, self.width(), self.height())
 
     def changeEvent(self, event):
         # KDE changing between light and dark colour schemes (System mode).
@@ -32739,6 +39247,20 @@ class Monitor(QMainWindow):
             "the Monitor has to be running; the widget has a button to start it. Nothing leaves "
             "this PC: the Monitor only answers on 127.0.0.1, with a key only you can read.")
 
+    def update_remote_label(self):
+        """v1.2.1: 📱 in the status bar while phones use the remote (click: Settings → Phone remote)."""
+        r = getattr(self, "remote", None)
+        phones = r.phones() if r is not None and r.running else []
+        ears = len(r.listeners) if r is not None else 0
+        if not phones and not ears:
+            set_text(self.remote_label, "")
+            self.remote_label.setVisible(False)
+            return
+        text = f"📱 {len(phones) or ears}" + (" 🔊" if ears else "")
+        set_text(self.remote_label, f'<a href="remote" style="text-decoration:none">{text}</a>')
+        self.remote_label.setToolTip("Phone remote: " + r.status_text())
+        self.remote_label.setVisible(True)
+
     def open_settings(self, page=None):
         """v1.2.0: Tools → Settings…, at `page` (an id from SETTINGS_PAGES)."""
         if self.settings_window is None:
@@ -32778,6 +39300,10 @@ class Monitor(QMainWindow):
         look for a call sign that names the radio."""
         self.unit_suggester.transcript_added(row)
         self.places_finder.transcript_added(row)
+        try:
+            self.live_transcript.view.add(row)          # v1.2.12
+        except Exception as exc:                  # the panel must never stop transcription
+            self.statusBar().showMessage(f"Live Transcript: {exc}", 5000)
         try:
             if self.adsb.transcript_added(row) and self.transcription_window is not None:
                 self.transcription_window.heard_changed(row)
@@ -33236,14 +39762,22 @@ class Monitor(QMainWindow):
         if reply.startswith("SENT: GLT"):
             return True          # keep the main status line quiet
         if reply.startswith(("REPLY: GST,", "REPLY: STS,")):
+            parsed = parse_screen_reply(reply[11:])
+            if parsed is not None:                       # v1.2.1: for the phone remote
+                self.remote_screen_now = remote_screen(parsed, reply[7:10])
+                self.remote_screen_at = time.monotonic()
             self.screen_mirror.handle(reply)
             self.battery_from_screen(reply)
             return True
         if reply in ("SENT: GST", "SENT: STS"):
             return True              # background battery reads stay out of the status line
         if reply.startswith("REPLY: JNT,"):
+            tags = getattr(self, "pending_jnt", None) or "?"
             self.handle_jnt_reply(reply[len("REPLY: JNT,"):])
+            self.remote.jnt_result(reply[len("REPLY: JNT,"):].strip() == "OK", tags)
             return True
+        if reply.startswith("REPLY: FQK,"):
+            self.remote.fqk_reply(reply[len("REPLY: FQK,"):])     # v1.2.1; Scanner Tools gets it too
         self.discovery.route(reply)
         self.custom_search.route(reply)
         if self.analyze.route(reply):
@@ -34720,6 +41254,7 @@ class Monitor(QMainWindow):
         self.places_finder.shutdown()
         self.map_server.shutdown()
         self.widget_server.shutdown()
+        self.remote.shutdown()
         self.sdrtrunk.shutdown()
         self.gqrx.shutdown()
         self.rdio_server.shutdown()
@@ -35166,14 +41701,15 @@ APP_ID = "sds100-monitor"        # matches /usr/share/applications/sds100-monito
 INSTANCE_SERVER = f"sds100-monitor-{os.getuid()}"
 
 
-def bring_forward_running(timeout_ms=500):
-    """1.1.82: if a Monitor is already running for this user, ask it to come forward. True if one answered."""
+def bring_forward_running(timeout_ms=500, message="show"):
+    """1.1.82: if a Monitor is already running for this user, ask it to come forward (1.2.12: or another message,
+    such as "transcript toggle"). True if one answered."""
     from PyQt6.QtNetwork import QLocalSocket
     socket = QLocalSocket()
     socket.connectToServer(INSTANCE_SERVER)
     if not socket.waitForConnected(timeout_ms):
         return False
-    socket.write(b"show\n")
+    socket.write((message + "\n").encode("utf-8"))
     socket.flush()
     socket.waitForBytesWritten(timeout_ms)
     socket.disconnectFromServer()
@@ -35191,14 +41727,47 @@ def listen_for_second_start(window):
             return None
 
     def show_window():
-        while server.hasPendingConnections():
-            server.nextPendingConnection().disconnectFromServer()
         if window.isMinimized():
             window.showNormal()
         window.show()
         window.raise_()
         window.activateWindow()
-    server.newConnection.connect(show_window)
+
+    def handle(line):
+        """1.2.12: "transcript toggle|show|hide" shows or hides the Live Transcript; anything else (older
+        Monitors send "show") brings the window forward."""
+        words = line.strip().split()
+        if len(words) == 2 and words[0] == "transcript":
+            window.live_transcript_command(words[1])
+        else:
+            show_window()
+
+    def read(sock, buffer):
+        buffer += bytes(sock.readAll())
+        while b"\n" in buffer:
+            line, _, buffer = buffer.partition(b"\n")
+            handle(line.decode("utf-8", "replace"))
+        return buffer
+
+    def connection():
+        while server.hasPendingConnections():
+            sock = server.nextPendingConnection()
+            state = {"buffer": b""}
+
+            def ready(s=sock, st=state):
+                st["buffer"] = read(s, st["buffer"])
+
+            def gone(s=sock, st=state):
+                st["buffer"] = read(s, st["buffer"])
+                if st["buffer"].strip():
+                    handle(st["buffer"].decode("utf-8", "replace"))
+                st["buffer"] = b""
+                s.deleteLater()
+            sock.readyRead.connect(ready)
+            sock.disconnected.connect(gone)
+            if sock.bytesAvailable():
+                ready()
+    server.newConnection.connect(connection)
     return server
 
 
@@ -35209,18 +41778,24 @@ if __name__ == "__main__":
     QApplication.setApplicationName(APP_ID)
     QApplication.setDesktopFileName(APP_ID)
     app = QApplication(sys.argv)
-    if not os.environ.get("SDS100_MONITOR_TEST_CLOSE_MS") and bring_forward_running():
+    transcript_command = live_transcript_command(sys.argv)      # 1.2.12: --toggle-transcript and the like
+    if not os.environ.get("SDS100_MONITOR_TEST_CLOSE_MS") and bring_forward_running(
+            message=f"transcript {transcript_command}" if transcript_command else "show"):
         os._exit(0)
     # 1.1.86: a restore that did not finish as the Monitor closed is applied now, before the settings are read.
     run_pending_restore(make_settings=lambda f: QSettings(str(f), QSettings.Format.IniFormat))
     saved = QSettings("SDS100Monitor", "Monitor110")
     THEME = Theme(str(saved.value("theme/mode", "dark")), str(saved.value("theme/accent", "blue")),
                   str(saved.value("theme/size", "normal")), system_is_dark())
+    apply_fonts(saved, app)                       # v1.2.6: the fonts chosen in Settings → Appearance
     window = Monitor()
     # Last chance before exit to stop anything started while the window was closing.
     app.aboutToQuit.connect(window.transcriber.shutdown)
     window.show()
+    window.apply_window_options()                 # v1.2.5: full screen / no title bar, as saved
     window.instance_server = listen_for_second_start(window)
+    if transcript_command in ("toggle", "show"):           # started by the shortcut: show the panel too
+        QTimer.singleShot(500, lambda: window.show_live_transcript(True))
     QTimer.singleShot(0, window.report_restore)
     if os.environ.get("SDS100_MONITOR_TEST_CLOSE_MS"):        # used by tests/test_real_qt.py
         QTimer.singleShot(int(os.environ["SDS100_MONITOR_TEST_CLOSE_MS"]), window.close)

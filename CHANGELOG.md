@@ -2,6 +2,156 @@
 
 Newest first. Versions before 1.1.47 were tested by hand on a real SDS100; from 1.1.47 on, every version also passes the automated tests.
 
+## v1.2.16: Transcription that learns from your corrections
+
+- **Word fixes.** Each transcript you correct (SAVE CORRECTION, a suggested correction you used, or Incidents → Edit Transcript) is compared with what Whisper wrote, and the words you changed are learned (*pleasant berg* → *Pleasantburg*). Once you have made the same fix twice (Settings → Transcription → Learning), it is made by itself on new calls; those words are underlined in green and listed under the transcript. Change one back and save, and that fix stops. Fixes of only common words (*to* → *two*), changes of capitals or punctuation, and transcripts written anew are not learned.
+- **Whisper hears it right.** The words you corrected to, and the names each talkgroup uses (capitalised words Whisper was sure of, heard three times or more), are given to Whisper for that talkgroup, ahead of your Vocabulary, so it expects them.
+- **What it has learned.** Settings → Transcription → Learning → WHAT IT HAS LEARNED… (or LEARNED… in the Transcription window) lists the word fixes, how often you made each and how often it was made by itself, and the names of each talkgroup. Turn a fix off, delete it, or add one yourself.
+- **Training set.** Each corrected call's recording and text is kept in ~/SDS100Monitor/training/ (audio/ and metadata.csv, the layout Whisper fine-tuning tools read), for teaching Whisper itself some day on a PC with a graphics card. It can be turned off.
+- New tests.
+
+## v1.2.15: Better corrections, and scrolling the Live Transcript
+
+- **Suggest correction finds more.** In 1.2.14 the AI assistant was asked to give back the whole transcript corrected, and a small model on a laptop nearly always gave it back unchanged. Now:
+  - the Monitor finds some corrections itself, with or without the AI assistant: unit call signs said in words that are one of your unit names (*engine twelve* → *Engine 12*, *ladder one two* → *Ladder 12*), and words close to a word in your Vocabulary or a unit name (*Pleasantberg* → *Pleasantburg*; looser for words the speech engine was unsure of);
+  - the AI assistant only lists what it thinks was misheard, one *heard => meant* line each, and is told which words the speech engine was unsure of. Its lines are used only where those words really are in the transcript.
+  - The window lists each change and where it came from. The button is now **SUGGEST CORRECTION**, and works with the AI assistant off.
+- **Live Transcript scrolls.** It keeps up to 200 of the day's calls. Scroll back with the scroll bar (shown once there are more calls than fit) or the mouse wheel; while you are back, it stays there and shows how many newer calls wait. Scroll to the newest, double-click or right-click → **Back to the Newest Call** to follow new calls again.
+- New tests.
+
+## v1.2.14: Unsure words and the AI assistant
+
+- **Unsure words:** the speech engine now keeps how sure it was of every word. Words it was less sure of than a setting (50% to begin with) are underlined in the Transcription window (hover for how many) and drawn dimmer, with a dotted line, in the Live Transcript, so you know which words to check. No AI model is needed. Calls transcribed before 1.2.14 have no word confidence; TRANSCRIBE AGAIN gives it.
+- **AI assistant** (*Tools → Settings… → Transcription → AI assistant*, off to begin with):
+  - **On this PC (Ollama):** a small language model (llama3.2:3b to begin with, about 2 GB) runs on this computer; nothing leaves it. The page has the install command, **CHECK OLLAMA**, **DOWNLOAD MODEL** and **TEST**.
+  - **Cloud: Claude (Anthropic):** with your own API key; faster and better, costs a little per request, and sends the transcripts it works on (never audio) to Anthropic. Asks before it is first used.
+  - **Incidents → AI SUMMARY:** a few sentences on the incident (what happened, where, which units, how it ended), shown above the tabs and in EXPORT INCIDENT…, and kept.
+  - **The day in words:** a summary of each finished day at the top of its daily report, written after midnight when no call is waiting to be transcribed (saved reports are made again with it); **AI SUMMARY** in the report window writes one for the day shown.
+  - **Transcription → SUGGEST CORRECTION (AI):** corrections using your unit names, vocabulary and ten codes, shown beside the original with the changed words marked. Nothing changes until you press USE THIS (it is then saved as a correction); every suggestion is kept in `~/SDS100Monitor/ai/`.
+  - One request at a time, in the background; the Monitor never waits for it.
+- New tests.
+
+## v1.2.13: Tests on the installed program
+
+- The real-Qt check (`tests/real_qt_check.py`) ran past its 5-minute limit in 1.2.12, which had it switch the whole program through every theme a second time to draw the Live Transcript. It now draws the Live Transcript in each theme the check already switches to. Each step is written to the error output with the time, the limit is 8 minutes, and if it is reached the test says which steps it got to.
+- The tests of `cleanup_old_installs.sh` failed on any PC with the package installed: the script rightly counts every folder install as old then, so the newest one was removed too. The tests now give the script a place with no package.
+- No change to how the program works.
+
+## v1.2.12: Live Transcript
+
+- **New: Live Transcript** (*View → Live Transcript*): the latest transcripts in large text, newest brightest, drawn in the theme's own style (the LCARS elbow, a glowing CRT bezel with the text typing out, the LCD case, the neon tube, the field radio plate, the walnut dial and so on; the plain themes in their colours).
+  - It is a panel like LIVE MONITOR: it can sit in the main window (under the other panels, not as another tab) or float as its own window. Floating, it has no window frame, a slim title bar to drag it by, a corner to resize it from, and by default stays on top of other programs. It can be partly see-through (*Opacity*) and can let clicks pass through to the window behind (off to begin with).
+  - Shows each call's time, channel or talkgroup and unit names, then what was said (split by speaker where the Monitor knows who was talking), optionally the ten codes decoded. The title bar shows ● RECEIVING while the scanner is receiving and ● transcribing… while a call is being transcribed.
+  - **Showing and hiding it:** *View → Live Transcript → Show Live Transcript*, its keyboard shortcut (Ctrl+Shift+L to begin with; any Monitor window must have the focus), a macro keypad key (new action *Windows → Show / hide the Live Transcript*), or from anywhere on the desktop with the command `sds100-monitor --toggle-transcript` (also `--show-transcript` and `--hide-transcript`), which a KDE global shortcut can run. If the Monitor isn't running, the command starts it with the panel shown.
+  - **Settings:** *Tools → Settings… → Transcription → Live Transcript*: how many transcripts (1–12), newest at the bottom or the top, text size, what each line shows, clearing the text after a quiet spell, on top, click-through, opacity and the shortcut. Right-click the panel for the common ones.
+  - Starts with the day's last transcripts, so it isn't empty after a restart.
+- Starting the Monitor a second time can now pass it a message (the commands above); starting it plainly still brings the open window forward, as before.
+- New tests (23); the real-Qt check draws the panel in every theme, floating and docked.
+
+## v1.2.11: Terminal-style link in the CRT themes
+
+- In **CRT (green)** and **CRT (amber)**, the link on the frame's status line (`[OFFLINE]`, `[ONLINE]`, `[RECEIVING]`) now types out like 80s terminal output: one character at a time with a solid block cursor, then the cursor blinks after it. Each new state types out again, and a change is picked up within a fraction of a second instead of at the next clock tick.
+- `[RECEIVING]` stays in inverse video (highlighted) for as long as the scanner is receiving.
+- `[OFFLINE]` is now the dimmer phosphor colour instead of red, so the CRT frame is monochrome too.
+
+## v1.2.10: Field radio in coyote, monochrome CRT
+
+- New theme **Field radio (coyote)** in *Tools → Settings… → Appearance → Mode*: the same field radio frame (metal case, screws, stencilled title, link lamp, amber readout window, toggle switches) in coyote brown, with dark brown panels and sand text. The amber readout, lamps and status colours are unchanged.
+- The original is now called **Field radio (olive)**. Saved settings and appearance profiles that use it carry on as they are.
+- Passes the same readability check as the other framed themes; new tests for its colours, and the real-Qt check paints it.
+- **CRT (green)** and **CRT (amber)** are now strictly monochrome: status colours, the coloured buttons (AVOID, START and the like), lines, the Scanner Screen mirror and the waterfall are all shades of the one phosphor colour. Status text stays bright enough to read at a glance; meaning now comes from the words, not the colour.
+
+## v1.2.9: Tidier top bar
+
+- The **PANEL** selector, its **Detach ↗** / **Dock ↙** buttons and the "Choose a panel…" hint under the connection row are gone. They repeated what is already in three places: the ◇ button on each panel's title bar, *View → Detach/Dock …* for each panel, and the right-click menu on a panel's tab. The panels now start right under the Link / Port / CONNECT row.
+
+## v1.2.8: Radar, Field radio, Nixie, Vintage receiver and Glass cockpit themes
+
+- **Five new themes** in *Tools → Settings… → Appearance → Mode*, each with colours and a frame of its own:
+  - **Radar**: a dark olive-green console with pale green text. A round radar scope with a turning sweep at the top left, the link and shortcuts as buttons under it, and a thin outline with corner marks round the window.
+  - **Field radio**: olive drab panels, khaki text, amber selected tabs. An olive metal case with screws in the corners, a stencilled title, a link lamp, an amber readout window, and toggle switches for the shortcuts.
+  - **Nixie**: warm black panels and glowing orange text. The clock in glowing nixie tubes across the top, a neon link bulb, and the shortcuts as glass capsules.
+  - **Vintage receiver**: cream panels, dark brown text, brass tabs. A walnut case, a brass nameplate, a pilot lamp, brass knobs for the shortcuts, and a slide-rule dial (25–1300 MHz) whose red needle follows the frequency being received.
+  - **Glass cockpit**: black displays, white text, cyan selections, magenta lines, like an aircraft's displays. An annunciator strip (LINK ONLINE / RECEIVING / OFFLINE), a signal-strength tape down the left that follows the RSSI, and softkeys along the bottom.
+- As in the other framed themes, status colours keep their meaning, the Scanner Screen mirror and waterfall keep their colours, nothing in the window is covered, and every stylesheet passes the readability check.
+- Fonts, first one installed: Radar: Share Tech Mono; Field radio: Stardos Stencil, Allerta Stencil, Black Ops One; Nixie: Nixie One; Vintage receiver: Playfair Display, Libre Baskerville, DejaVu Serif; Glass cockpit: B612 (the free font made for aircraft displays).
+- New tests (6 and more frame checks); the real-Qt check paints all five.
+
+## v1.2.7: Appearance profiles
+
+- **New: appearance profiles.** Save everything on *Tools → Settings… → Appearance* under a name and switch between them: theme mode, accent, text size, scanlines, full screen, the title bar, and both fonts.
+  - In *Settings → Appearance → Profiles*: pick a profile and **LOAD** (it is used at once and the page shows it), **SAVE AS…** (saves what the page shows, also unsaved changes), **DELETE**.
+  - *View → Appearance Profile* lists the profiles (the one in use is ticked) to switch with one click, with *Save Current Appearance As…* and *Appearance Settings…*.
+  - A profile with a font that isn't installed keeps it, marked *(not installed)*; the desktop's font is used meanwhile.
+  - Profiles are kept with the settings (`~/.config/SDS100Monitor/`), so Back Up Settings and Data includes them.
+- New tests (6); the real-Qt check saves, loads and deletes a profile.
+
+## v1.2.6: Font choice
+
+- **New: choose the program's fonts** in *Tools → Settings… → Appearance → Fonts*:
+  - **Font**: the font for the whole program, menus, panels, tables and drawn text (charts, graph labels, the waterfall's scale). **System default** (the default) uses your desktop's font, as before (KDE: System Settings → Text & Fonts).
+  - **Fixed-width font**: for the Scanner Screen mirror, the Command Console and the transcription engine log. **System default** uses the system's Monospace font.
+  - Each list shows the fonts installed on the PC; the fixed-width list only fixed-width ones. Changes apply at once to every open window, and are remembered.
+- Sizes still follow **Text size**. The framed themes (Starship console, CRT, LCD, Neon, Punk) keep their own fonts on their frame, menus, tabs and headings; the chosen font is used everywhere else.
+- New tests (6); the real-Qt check also chooses fonts and goes back to the system's.
+
+## v1.2.5: Full screen and the title bar
+
+- **New: full screen.** *View → Full Screen* or **F11** (also *Tools → Settings… → Appearance → Window*). The main window fills the screen; F11 again goes back. Remembered for next time.
+- **New: show or hide the title bar.** *View → Show Title Bar* or **Ctrl+Shift+T** (also in *Settings → Appearance → Window*). Without the title bar, drag the menu bar's empty space (or the theme's frame) to move the window, double-click it to maximize or restore, and use the grip in the bottom-right corner to resize. Remembered for next time.
+- New tests (4); the real-Qt check also goes full screen, hides the title bar and puts both back.
+
+## v1.2.4: Frames of their own, the LCD segment font and the Punk theme
+
+- **CRT, LCD and Neon now have frames of their own** instead of the Starship console layout:
+  - **CRT:** an old terminal: a rounded screen bezel, a status line across the top (the title with a cursor, `[ONLINE]`, the clock, UTC and receptions) and a row of `[WATERFALL] [SCREEN] [ANALYZE] [SETTINGS]` keys along the bottom.
+  - **LCD:** a scanner-style device: a dark case, an LCD display strip across the top (title, a link LED, and the clock in segment digits) and a row of rubber keys along the bottom.
+  - **Neon:** 80s synthwave: a rounded sunset banner across the top (title, link pill, clock), a glowing pink outline round the window, and a perspective-grid strip along the bottom with neon pill buttons. Its colours are as in 1.2.3.
+- **New: Punk theme**, a blue-green sci-fi HUD: near-black teal panels, pale green text, bright green tabs with dark text, neon green and cyan accents with electric blue. Its frame has the title in circled letters, the clock top right, a column of square tiles down the left (LINK, WATERFALL, SCREEN, ANALYZE, SETTINGS), a chamfered glowing outline round the window and a tick ruler along the bottom.
+- **LCD: a 7-segment style font, SDS Segment**, made for the Monitor and installed with it (in `fonts/`; nothing to install). Digits are 7-segment; letters use 14-segment shapes so every letter is readable. The LCD theme uses it on the frame, menus, tabs, headings, buttons, the status line and the Scanner Information panel; tables and long text keep a normal font.
+- The shortcuts and the link state work as before in every frame; in a narrow or short window the last shortcuts are left out rather than squeezed.
+- New tests for the frames (each inside the window, clear of the panels, none squeezed, link state shown) and the font; every framed theme still passes the readability check.
+- Not yet tested on the real program: checked with the tests and drawings made from the same layouts.
+
+## v1.2.3: CRT, LCD and Neon themes
+
+- **New themes** in *Tools → Settings… → Appearance → Mode*, each with its own frame around the main window (the same layout as the Starship console frame: title bar, shortcut blocks down the side, the readout and a bottom bar):
+  - **CRT (green)** and **CRT (amber)**: a black screen in one phosphor colour, a terminal font, outlined buttons with square corners, selected tabs and pressed buttons in inverse video. The frame is drawn as glowing outlines with `[BRACKETED]` labels; a block lights up (inverse) under the mouse, and LINK lights up while receiving. **Scanlines** over the main window, with a tick box in Appearance to turn them off.
+  - **LCD**: a grey-green unlit LCD with dark segment-style text; buttons and tabs are dark keys with light text. The frame is a dark device case with key-like blocks, and the readout is a little LCD window (in a 7-segment font if DSEG7 is installed).
+  - **Neon**: deep purple panels, near-white text, hot pink tabs, saturated buttons with neon borders. The frame has a sunset-gradient bar across the top, glowing neon blocks, and a perspective grid along the bottom.
+- In all of them status colours keep their meaning (green good, amber warning, red bad, cyan control channel), the Scanner Screen mirror and the waterfall keep their own colours, text size applies and accents don't.
+- Fonts, first one installed: CRT: VT323, IBM Plex Mono, Share Tech Mono, Terminus, DejaVu Sans Mono; LCD: DSEG14 Classic, Share Tech Mono, IBM Plex Mono, DejaVu Sans Mono; Neon: Orbitron, Audiowide, Michroma, Exo 2. They are used on the frame, menus, tabs and headings.
+- New tests (8); the readability test now checks every stylesheet in every framed theme (4.5:1 wherever Dark had it). The real-Qt check paints each frame and the scanlines.
+- Not yet tested on the real program: checked with the tests and drawings of each frame from the same measurements.
+
+## v1.2.2: Starship console theme
+
+- **New: Starship console theme.** *Tools → Settings… → Appearance → Mode → Starship console*. A starship-console look: black panels, warm peach text, orange tabs and menu highlights, and buttons as rounded pills in pastel colours with black text.
+  - **The main window gets a frame:** an elbow and bar across the top with the title, a column of blocks down the left, and an elbow and bar along the bottom. The frame has margins of its own, so nothing in the window is covered or squeezed.
+  - **The blocks down the left:** **LINK** shows OFFLINE (red), ONLINE or RECEIVING (gold); **WATERFALL**, **SCREEN**, **ANALYZE** and **SETTINGS** open those windows. The long block below shows the time, UTC, the year and day of the year, and the reception count from the statistics panel. In a short window the lower blocks are left out rather than shrunk.
+  - **What stays the same:** status colours keep their meaning (green good, amber warning, red bad or encrypted, cyan control channel); the Scanner Screen mirror and the waterfall keep their own colours. The text size setting applies, frame included; accents don't apply.
+  - **Font:** the frame, buttons, tabs and menus use a tall, narrow font: Antonio if installed (free, from Google Fonts), otherwise Oswald, Bebas Neue, Roboto Condensed, Liberation Sans Narrow or DejaVu Sans Condensed, whichever is found first.
+  - Dialogs and the other windows take the colours only, without the frame.
+- New tests (20), including one that checks every stylesheet in the program stays readable in the new theme (4.5:1 contrast wherever Dark had it).
+- Not yet tested on the real program: checked with the tests and a drawing of the frame made from the same measurements.
+
+## v1.2.1: Phone remote
+
+- **New: control the scanner and listen to it from your phone.** **Tools → Phone Remote…** (also *Settings → Phone remote*). The Monitor serves a phone-sized page that you open in the phone's web browser. On Android, open it in Chrome, then ⋮ → **Add to Home screen**, and it opens like an app. Nothing to install on the phone.
+  - **Scanner screen** (a live copy of the scanner's display, with the alert LED) or **Information** (channel, frequency, talkgroup, unit, system, department, site, list, RSSI, hold, battery…).
+  - **Controls:** Scan, Channel / System / Department hold, previous and next channel, Avoid and Remove avoid (the phone asks first), **volume** and **squelch** sliders.
+  - **Keypad:** every key of the Monitor's keypad (System, Dept, Channel, Menu, Func, Avoid, knob left/push/right, 0–9, ./No, E/Yes, Replay, Light, Range).
+  - **Quick keys:** the Favorites List quick keys, with their names from SDS-Manager; tap one to turn it on or off.
+  - **Number tag:** go to a list / system / channel number tag, or pick one of the tagged items from SDS-Manager.
+  - **LISTEN:** plays what PC AUDIO CAPTURE hears (or the SDS200's network audio) on the phone, about a quarter of a second behind. **Normal** (16 kHz, about 115 MB an hour) or **Data saver** (8 kHz, about 58 MB an hour). PC audio capture has to be on in the Scanner Control panel; recording, transcription and everything else carry on as before.
+- **Where it works:** this PC's own network, and away from home through a VPN such as **Tailscale** (or WireGuard). Addresses from the internet are refused unless you tick *Allow any address* (not advised). Don't open the port on your router.
+- **Pairing:** the settings page shows a **QR code** for each of the PC's addresses (Tailscale first). Scan it with the phone's camera and the phone is paired; it keeps the key itself. A phone pairs once for each address it uses (the Tailscale address works at home too). **NEW KEY…** unpairs every phone. Twenty wrong keys from one address in a minute lock it out for 5 minutes.
+- **Off until you turn it on** (Settings → Phone remote → *Turn on the phone remote*, then Apply). Port 8460; settable. If the phone can't reach the page, the PC's firewall may be blocking the port (the settings page shows the `ufw` command).
+- The status bar shows 📱 (and 🔊 while a phone is listening) when phones are using the remote; click it for the settings page.
+- Up to 4 phones can listen at once.
+- New tests (32), including a check that the QR codes read correctly.
+- Not yet tested on a real phone or scanner: checked in Chrome (phone screen size) against a simulated scanner and a test tone. Whether Android keeps playing with the screen off depends on Chrome; keep the page open if it stops.
+
 ## v1.2.0: One Settings window
 
 - **New: Tools → Settings…** (Ctrl+,) holds every setting in one window, with a list of pages on the left: Connection; Appearance (with Scanner Information panel and Plasma widget); PC audio capture; Transcription; Alerts (with Alert sounds, Phone alerts, Activity Watch, Weather and Tone-Out, Close Call, Incidents, Aircraft (ADS-B)); Other receivers (SDRTrunk, GQRX, Rdio Scanner); GPS and maps; Reports; Analyze logging; Storage; Macro keypad; Updates.

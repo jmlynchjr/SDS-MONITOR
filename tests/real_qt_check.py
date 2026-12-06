@@ -94,7 +94,17 @@ mon = importlib.util.module_from_spec(spec)
 sys.modules["sds100_monitor"] = mon
 
 
+def expect(ok, why):
+    if not ok:
+        raise AssertionError(why)
+
+
+STARTED = time.monotonic()
+
+
 def step(label, func):
+    sys.stderr.write(f"{time.monotonic() - STARTED:7.1f}s  {label}\n")    # 1.2.13: where a slow check is
+    sys.stderr.flush()
     try:
         func()
     except Exception:
@@ -141,9 +151,102 @@ def main():
             continue
         step(f"show {type(widget).__name__}", widget.show)
         opened.append(type(widget).__name__)
+    # 1.2.12: the Live Transcript, floating, so each theme below paints it too.
+    dock = window.live_transcript
+    call = ["2026-12-05 14:32:05", "Greenville", "Fire", "FD Dispatch", "TGID:1201", "", "4.2", "check.mp3",
+            "Engine 12 respond to 400 Main Street for a reported structure fire, smoke showing", "small.en", ""]
+    step("transcript show", lambda: window.show_live_transcript(True))
+    step("transcript add", lambda: dock.view.add(call))
+
+    def transcript_paint(mode):
+        step(f"{mode} transcript paint", lambda: (dock.view.grab(), dock.title.grab()))
+    transcript_paint("dark")
     for group, key in (("mode", "light"), ("accent", "green"), ("size", "large"), ("mode", "night"),
                        ("mode", "dark"), ("accent", "blue"), ("size", "normal")):
         step(f"theme {group}={key}", lambda g=group, k=key: window.set_theme_option(g, k))
+        if group == "mode":
+            transcript_paint(key)
+    # 1.2.2: the LCARS theme and its frame: drawn, measured with the real fonts, and every block clicked.
+    step("theme mode=lcars", lambda: window.set_theme_option("mode", "lcars"))
+    frame = window.lcars_frame
+    step("lcars frame shown", lambda: expect(frame.was_active and frame.data, "the frame should show in LCARS"))
+    step("lcars frame resize", lambda: window.resize(900, 420))
+    pump(100)
+    step("lcars frame paint", lambda: frame.grab())
+    transcript_paint("lcars")
+    for block in ("link", "waterfall", "screen", "analyze", "settings"):
+        step(f"lcars block {block}", lambda b=block: frame.activate(b))
+    pump(100)
+    # 1.2.3: the other framed themes, each painted with the real fonts; scanlines only in CRT.
+    for mode in ("crt_green", "crt_amber", "lcd", "neon", "punk", "radar", "field", "field_coyote", "nixie", "vintage", "aviation"):
+        step(f"theme mode={mode}", lambda m=mode: window.set_theme_option("mode", m))
+        pump(100)
+        step(f"{mode} frame paint", lambda: frame.grab())
+        step(f"{mode} scanlines", lambda m=mode: expect(frame.scanlines_shown == m.startswith("crt"),
+                                                        "scanlines only in the CRT themes"))
+        step(f"{mode} block hover", lambda: frame.activate("link"))
+        transcript_paint(mode)
+        if mode.startswith("crt"):                       # 1.2.12: the newest transcript types out
+            dock.view.add(call)
+            for i in range(15):
+                step(f"{mode} transcript type {i}", dock.view.type_tick)
+        if mode.startswith("crt"):                       # 1.2.11: the link types out, then the cursor blinks
+            for i in range(30):
+                step(f"{mode} type step {i}", frame.type_tick)
+            step(f"{mode} typed", lambda: expect(not frame.typer.typing(), "the link should have typed out"))
+            step(f"{mode} typed paint", lambda: frame.grab())
+    if frame.scanlines is not None:
+        step("scanlines paint", lambda: frame.scanlines.grab())
+    # 1.2.14: unsure words and the AI assistant (off: the buttons say so and open Settings)
+    step("ai settings page", lambda: window.open_settings("ai"))
+    pump(100)
+    step("ai settings changed", lambda: window.ai_settings_changed())
+    dock.view.entries[-1:] and dock.view.entries[-1].update(unsure={"engine", "main"})
+    transcript_paint("unsure")
+    step("learned dialog", lambda: mon.LearnedDialog(window).close())        # 1.2.16
+    for i in range(20):                                   # 1.2.15: enough calls to scroll
+        dock.view.add(call[:7] + [f"check{i}.mp3"] + [f"Call {i}: Medic 4 en route"] + call[9:])
+    step("transcript scroll back", lambda: dock.view.scroll_by(5))
+    transcript_paint("scrolled")
+    step("transcript wheel and bar", lambda: (dock.view.bar.setValue(dock.view.bar.maximum()), dock.view.sync_bar()))
+    step("transcript to newest", lambda: dock.view.scroll_by(-dock.view.back))
+    step("transcript on top + click-through", lambda: (window.set_live_transcript_option("click_through", True),
+                                                       window.set_live_transcript_option("click_through", False)))
+    step("transcript dock", lambda: window.attach_dock(dock))
+    pump(100)
+    step("transcript docked paint", lambda: dock.view.grab())
+    step("transcript float", lambda: window.detach_dock(dock))
+    pump(100)
+    step("transcript menu", lambda: window.update_live_transcript_menu())
+    step("transcript toggle", lambda: (window.show_live_transcript(), window.show_live_transcript()))
+    step("transcript hide", lambda: window.show_live_transcript(False))
+    step("theme mode=dark", lambda: window.set_theme_option("mode", "dark"))
+    # 1.2.5: full screen and no title bar, and back.
+    step("full screen", lambda: window.set_window_option("fullscreen", True))
+    pump(100)
+    step("no title bar", lambda: window.set_window_option("titlebar", False))
+    pump(100)
+    step("full screen off", lambda: window.set_window_option("fullscreen", False))
+    step("title bar back", lambda: window.set_window_option("titlebar", True))
+    pump(100)
+    step("window shown", lambda: expect(window.isVisible(), "the window should be visible again"))
+    # 1.2.6: choosing fonts, and back to the system's.
+    fonts = window.__class__.__module__ and __import__(window.__class__.__module__)
+    family = next((f for f, _ in fonts.font_choices()[1:]), "")
+    mono = next((f for f, _ in fonts.font_choices(fixed=True)[1:]), "")
+    step("choose fonts", lambda: (window.settings.setValue("font/family", family),
+                                  window.settings.setValue("font/mono", mono), window.apply_fonts_now()))
+    pump(100)
+    step("system fonts", lambda: (window.settings.setValue("font/family", ""),
+                                  window.settings.setValue("font/mono", ""), window.apply_fonts_now()))
+    # 1.2.7: appearance profiles: save, switch away, load, delete.
+    step("save profile", lambda: window.save_appearance_profile("Real Qt test"))
+    step("switch theme", lambda: window.set_theme_option("mode", "lcd"))
+    step("load profile", lambda: window.load_appearance_profile("Real Qt test"))
+    step("profile menu", lambda: window.build_profile_menu())
+    step("delete profile", lambda: window.delete_appearance_profile("Real Qt test"))
+    step("theme mode=dark again", lambda: window.set_theme_option("mode", "dark"))
+    step("lcars frame hidden", lambda: expect(not frame.was_active, "the frame should hide in Dark"))
     pump(200)
     for widget in app.topLevelWidgets():
         if widget is not window and widget.isVisible():

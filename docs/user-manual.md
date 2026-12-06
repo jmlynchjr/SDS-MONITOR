@@ -1,12 +1,12 @@
 # SDS100 Monitor User Manual
 
-Version 1.2.0 · by J. Lynch, developed with the help of AI (Anthropic's Claude) · [PDF with each release](https://github.com/jmlynchjr/SDS-MONITOR/releases)
+Version 1.2.16 · by J. Lynch, developed with the help of AI (Anthropic's Claude) · [PDF with each release](https://github.com/jmlynchjr/SDS-MONITOR/releases)
 
 Use the outline button (☰) at the top right of this file to jump to a chapter.
 
 ## About this manual
 
-This manual describes **SDS100 Monitor version 1.2.0**, a Linux program for monitoring and controlling a Uniden SDS100 scanner from a PC over its USB cable. It also works with the SDS150, and with the SDS200 over USB or its network port (chapter 3). It runs on desktop Linux PCs and on the Raspberry Pi (chapter 25).
+This manual describes **SDS100 Monitor version 1.2.16**, a Linux program for monitoring and controlling a Uniden SDS100 scanner from a PC over its USB cable. It also works with the SDS150, and with the SDS200 over USB or its network port (chapter 3). It runs on desktop Linux PCs and on the Raspberry Pi (chapter 25).
 
 The chapters follow the program's menus and panels. Chapters 1 to 4 cover installing, connecting and the main window, and are worth reading first. The rest can be read as you need them.
 
@@ -45,8 +45,10 @@ SDS100 Monitor connects to the SDS100's USB port and reads the scanner's status 
 
 - show what the scanner is receiving (system, department, channel, talkgroup, unit, frequency, signal), and keep a **reception history** of every transmission with statistics;
 - **control the scanner** from the PC: hold, avoid, next and previous, volume and squelch, a full on-screen keypad, the scanner's menus, a live copy of its screen, the clock, quick keys, service types and location;
+- **control the scanner and listen to it from your phone**, in the phone's web browser, at home or through a VPN (the phone remote);
 - show the scanner's **waterfall** live and tune from it;
-- **record each transmission** as its own MP3 through the PC's sound input, and **transcribe** the speech on this computer;
+- **record each transmission** as its own MP3 through the PC's sound input, and **transcribe** the speech on this computer, shown as it comes in on the **Live Transcript**, a panel that can also float on top of other programs;
+- mark the words the speech engine was **unsure** of, and use an optional **AI assistant**, on this PC or in the cloud, to sum up incidents and days and to suggest corrections to transcripts;
 - take calls from **SDRTrunk** as a **second receiver**, filling in what the scanner missed, and log and record what **GQRX** hears, such as shortwave;
 - keep a log of **radio unit IDs**, name them, and study them (profiles, fleet map, name suggestions);
 - find **incidents** in the traffic, watch for **unusual activity**, search everything, and send **alerts** to the desktop or your phone;
@@ -58,7 +60,7 @@ SDS100 Monitor connects to the SDS100's USB port and reads the scanner's status 
 - look up **ten codes** by agency and location, and decode them in transcripts;
 - read an ADS-B receiver (readsb or dump1090) on the same PC: **emergency squawk alerts**, watched aircraft, and **aircraft matched to callsigns** heard on airband;
 - write a **daily report** of each day (window, PDF or HTML), and give each incident a one-line **headline**;
-- change its look with **themes** (Dark, Light, System, Night) and text sizes;
+- change its look with **themes** (Dark, Light, System, Night, Starship console, CRT, LCD, Neon, Punk, Radar, Field radio, Nixie, Vintage receiver, Glass cockpit) and text sizes;
 - **install as a package** with apt, and **check for updates** itself;
 - run its own **automated tests** on your PC to check that everything works.
 
@@ -71,6 +73,7 @@ SDS100 Monitor connects to the SDS100's USB port and reads the scanner's status 
   - **PC audio capture:** a cable from the scanner's headphone jack to the PC's line-in or a USB sound card, plus Qt Multimedia and `ffmpeg`. An SDS200 on the network can send its audio over the network instead, with no cable (chapter 9).
   - **SDRTrunk as a second receiver:** SDRTrunk with its SDR dongles, on this PC or another one on your network (chapter 9).
   - **GQRX as a second receiver:** GQRX and an SDR on this PC (chapter 9).
+  - **Phone remote:** a phone with a web browser (Chrome on Android), on the same Wi-Fi as the PC, or with Tailscale or WireGuard to use it away from home (chapter 9).
   - **Transcription:** about 300 MB of disk for the speech engine plus the model, and `python3-venv`. An NVIDIA graphics card makes it faster but isn't needed.
   - **GPS:** a USB GPS receiver, or a phone that can send its position over Wi-Fi.
   - **Places and Map:** an internet connection, for address lookups and map tiles.
@@ -96,7 +99,7 @@ SDS100 Monitor is installed as a Debian package, which apt sets up together with
 1. Download `sds100-monitor_<version>_all.deb` from the project's releases page, **github.com/jmlynchjr/SDS-MONITOR/releases**.
 2. In a terminal, in the folder you downloaded it to, run:
 
-   `sudo apt install ./sds100-monitor_1.2.0_all.deb`
+   `sudo apt install ./sds100-monitor_1.2.16_all.deb`
 
    (use the version you downloaded). apt also installs PyQt6 and pyserial if they're missing, and Qt Multimedia and `ffmpeg`, which PC audio capture needs (chapter 9).
 
@@ -237,13 +240,15 @@ The main window holds four panels. By default they're tabs along the bottom of t
 | **SDS100 KEYPAD** | An on-screen copy of the scanner's keys and knob (chapter 6). |
 | **SCANNER INFORMATION** | What the scanner is receiving right now (chapter 5). |
 
+A fifth panel, **LIVE TRANSCRIPT**, shows the latest transcripts in large type (chapter 10). It is hidden until you show it with **View → Live Transcript** or **Ctrl+Shift+L**, and floats as its own window to begin with. Docked, it goes under the other panels instead of becoming one more tab.
+
 Each panel can be:
 
 - **dragged** by its tab or title to another place, or next to another panel;
 - **detached** into its own window, and **docked** again;
 - **hidden** and shown again from the **View** menu.
 
-Right-click a panel's tab or title area for **Detach**, **Dock**, **Hide**, **Show all**, **Reset** and **Save layout**. The **View** menu has the same options for each panel, and **View → Return all panels to tabs** puts everything back the way it started. The **PANEL** selector at the top does the same job from a list.
+Right-click a panel's tab or title area for **Detach**, **Dock**, **Hide**, **Show all**, **Reset** and **Save layout**. The **View** menu has the same options for each panel, and **View → Return all panels to tabs** puts everything back the way it started. The ◇ button on a panel's title bar also detaches it, and clicking it again docks it.
 
 The layout, including the size and position of detached panels, is saved when you quit.
 
@@ -256,14 +261,14 @@ Most tools open in their own window rather than as a panel: the waterfall, the S
 | Menu | Items |
 |---|---|
 | **History** | Browse CSV archives…, Activity Charts…, Unit ID Log…, Unit Profile…, Audio Recordings…, Search Everything… (Ctrl+F), Fleet Map…, Incidents…, Daily Report…, Unit Name Suggestions… |
-| **View** | Transcription…, the four panels, Detach/Dock for each panel, Scanner Screen…, Waterfall…, Scanner Tools…, Return all panels to tabs |
-| **Tools** | **Settings…** (Ctrl+,; below); Analyze…, Custom Search… (chapter 13), Antenna Test…; **Scanner ▸** Scanner Screen…, Scanner Menu…, Scanner Tools…, Command Console…; GQRX Scan… (chapter 9); **Alerts ▸** Activity Watch…; **Maps ▸** Places and Map…, Aircraft (ADS-B)… (chapter 26); Ten Codes…, Audio Level Check… (chapter 10), Signal and Attenuator… (chapter 16), Storage… (chapter 27); Back Up Settings and Data…, Restore Settings and Data… (chapter 27) |
+| **View** | Transcription…, the four panels, Detach/Dock for each panel, **Live Transcript ▸** (Show Live Transcript (Ctrl+Shift+L), Float as Its Own Window, Stay on Top of Other Windows, Let Clicks Through, Clear, Live Transcript Settings…; chapter 10), Scanner Screen…, Waterfall…, Scanner Tools…, Return all panels to tabs, Full Screen (F11), Show Title Bar (Ctrl+Shift+T), Appearance Profile |
+| **Tools** | **Settings…** (Ctrl+,; below); Phone Remote… (chapter 9); Analyze…, Custom Search… (chapter 13), Antenna Test…; **Scanner ▸** Scanner Screen…, Scanner Menu…, Scanner Tools…, Command Console…; GQRX Scan… (chapter 9); **Alerts ▸** Activity Watch…; **Maps ▸** Places and Map…, Aircraft (ADS-B)… (chapter 26); Ten Codes…, Audio Level Check… (chapter 10), Signal and Attenuator… (chapter 16), Storage… (chapter 27); Back Up Settings and Data…, Restore Settings and Data… (chapter 27) |
 | **Discovery** | Discovery Control…, Load Sessions, Start Last Session, Exit Discovery (Resume Scan) |
 | **Close Call** | Close Call Hits…, Mode: Off / Priority / Do Not Disturb, Check Current Mode, Start Close Call Only, Resume Scan, Close Call Bands…, Close Call Settings on Scanner… |
 | **Modes** | Weather and Tone-Out…, Weather (Weather Scan; Weather Alert: Alert Only, SAME 1–5 with their names, All FIPS; Weather Alert Priority; Check Weather Alert Priority), Start Tone-Out, Scanner Recordings…, Resume Scan (chapter 20) |
 | **Help** | Check for Updates…, Project Page, About SDS100 Monitor (chapter 23) |
 
-**Ctrl+F** opens Search Everything from any SDS100 Monitor window.
+**Ctrl+F** opens Search Everything from any SDS100 Monitor window. **Ctrl+Shift+L** shows or hides the Live Transcript (chapter 10; the key can be changed in Settings).
 
 ### Settings
 
@@ -272,11 +277,14 @@ Most tools open in their own window rather than as a panel: the waterfall, the S
 | Page | What it sets | Chapter |
 |---|---|---|
 | **Connection** | Baud, polling, push updates, connect at startup, reconnect automatically | 3 |
-| **Appearance** | Theme mode, accent and text size | 19 |
+| **Appearance** | Profiles, theme mode, accent, text size, scanlines, full screen, the title bar and fonts | 19 |
 | › **Scanner Information panel** | The panel's lines, colours and conditional colours | 5 |
 | › **Plasma widget** | Sharing the panel with the Plasma widget | 5 |
+| **Phone remote** | Controlling the scanner and listening from your phone, and pairing phones | 9 |
 | **PC audio capture** | Pre-roll, post-roll, minimum length, MP3, silence level, SDS200 network audio | 9 |
 | **Transcription** | The speech engine, model, vocabulary and the rest | 10 |
+| › **Live Transcript** | What the Live Transcript shows, its own window, and its keyboard shortcut | 10 |
+| › **AI assistant** | Marking unsure words, and the AI assistant on this PC (Ollama) or in the cloud (Claude) | 10 |
 | **Alerts** | Desktop notification, sound, how often an alert rule may repeat | 7 |
 | › **Alert sounds** | A sound for each kind of alert | 12 |
 | › **Phone alerts** | Push notifications to your phone | 12 |
@@ -319,6 +327,7 @@ The status bar along the bottom shows messages, the scanner's model and firmware
 | ● **REC** (red) | The scanner is recording to its SD card | — |
 | ● **PC AUDIO** (green) | A transmission is being recorded on the PC | — |
 | **GPS** | GPS status: green with a fix, amber waiting, red error | Settings → GPS and maps |
+| Phone icon and a number, with a speaker icon | Phones using the phone remote, and the speaker while one is listening (chapter 9) | Settings → Phone remote |
 | **Battery 4.21 V ≈ 100%** | Battery voltage and an estimated charge (red at about 15%) | — |
 | **⇣ push** / **⟳ poll** | How the status is read, and how often | Polling settings |
 | **⬆ Update … available** | A newer version was found (chapter 23) | Check for Updates |
@@ -769,7 +778,7 @@ The same fields are also stored separately (START, END, DURATION, SYSTEM, DEPART
 
 ### Listening on your phone: Rdio Scanner
 
-**Tools → Settings… → Rdio Scanner** sends every recorded call to an **Rdio Scanner** server, a free (GPL v3) web app for scanner traffic. On your phone or in any browser it lists the calls with their system, talkgroup, channel and units, plays them live, lets you replay them and choose which talkgroups to hear, and can be added to the phone's home screen like an app.
+**Tools → Settings… → Rdio Scanner** sends every recorded call to an **Rdio Scanner** server, a free (GPL v3) web app for scanner traffic. On your phone or in any browser it lists the calls with their system, talkgroup, channel and units, plays them live, lets you replay them and choose which talkgroups to hear, and can be added to the phone's home screen like an app. To control the scanner from the phone and hear it live, see *Phone remote* below.
 
 **Setting up Rdio Scanner** (once, on this PC or another one that is always on):
 
@@ -811,6 +820,52 @@ A few seconds after the Monitor starts, it checks whether the **Server** address
 
 > [!TIP]
 > If Rdio Scanner is a system service, it's simpler to have it start with the PC: `sudo systemctl enable rdio-scanner`. Then the Monitor finds it already running and asks for no password.
+
+### Phone remote
+
+**Tools → Phone Remote…** (also **Tools → Settings… → Phone remote**) lets you control the scanner and listen to it from your phone. The Monitor serves a phone-sized page, which you open in the phone's web browser; nothing needs installing on the phone. On Android, Chrome's **⋮ → Add to Home screen** gives it its own icon, and it then opens like an app.
+
+The page has:
+
+| Part | What it does |
+|---|---|
+| **Scanner screen** / **Information** | A live copy of the scanner's display, with the alert LED; or the channel, frequency, talkgroup, unit, system, department, site, list, RSSI, hold, battery and reception time. |
+| **LISTEN** | Plays what PC audio capture hears (or the SDS200's network audio) on the phone, about a quarter of a second behind. **Quality:** **Normal** (16 kHz, about 115 MB an hour) or **Data saver** (8 kHz, about 58 MB an hour). |
+| **Controls** | **SCAN**, **CH HOLD**, **SYS HOLD**, **DEPT HOLD**, **◀ CH**, **CH ▶**, **AVOID** and **UN-AVOID** (the phone asks first), and **VOLUME** and **SQUELCH** sliders. |
+| **Keypad** | Every key of the Monitor's keypad (chapter 6): System, Dept, Channel, Menu, Func, Avoid, the knob, 0–9, ./No, E/Yes, Replay, Light and Range. |
+| **Quick keys** | The Favorites List quick keys, with their names from SDS-Manager. Green keys are scanned; tap one to turn it on or off. **READ FROM SCANNER** reads them again. |
+| **Number tag** | Go to a list / system / channel number tag (chapter 6), or pick one of the items that have number tags in SDS-Manager. |
+
+The page follows the scanner twice a second. Presses go to the scanner as if made in the Monitor, and nothing is sent while the scanner isn't connected; the line under the page says what happened.
+
+#### Setting it up
+
+1. In **Tools → Phone Remote…**, tick **Turn on the phone remote** and press **Apply**. It is off until you do.
+2. Put the phone on the same Wi-Fi as the PC. To use it away from home, install **Tailscale** on the PC and the phone and sign in to both (see *Away from home* under Rdio Scanner, above).
+3. Under **PAIR A PHONE**, choose the **Address**. Tailscale's address is listed first and works at home too, so pairing with it is enough. Scan the QR code with the phone's camera: the page opens in the browser and the phone is paired. It keeps the key itself.
+4. On Android, in Chrome: **⋮ → Add to Home screen**.
+
+| Setting or button | What it does |
+|---|---|
+| **Turn on the phone remote** | Off to begin with. |
+| **Let phones listen to the PC audio capture** | On to begin with. Untick it and the controls still work, but LISTEN is refused. |
+| **Port** | 8460 to begin with. |
+| **Allow any address** | Lets addresses from the internet try the key. Not advised; leave it off and use a VPN. |
+| **Address** and **↻** | This PC's addresses, Tailscale first; **↻** looks again (after starting Tailscale, for example). |
+| **COPY LINK** | Copies the address with the pairing key, to send to your own phone. Under the QR code is the key itself, which the page also accepts if pasted. |
+| **NEW KEY…** | Makes a new pairing key. Every paired phone stops working until it scans the new QR code. |
+
+A phone pairs once for each address it uses: pairing over the home network doesn't pair the Tailscale address, and the other way round. While phones use the remote, the status bar shows a phone icon with how many, and a speaker icon while one is listening; click it to open this page.
+
+#### Listening
+
+LISTEN plays what PC audio capture hears, so capture must be on in the Scanner Control panel (*Setup*, above); the page says so when it isn't. Listening doesn't change recording, transcription or anything else, and up to 4 phones can listen at once. If the phone's connection can't keep up, the page skips ahead to stay close to live, and says how often it did. Android may stop the sound when the screen turns off; keep the page open and in front if it does.
+
+> [!CAUTION]
+> The phone remote answers only this PC's own networks and VPN addresses (home network, Tailscale, WireGuard); requests from internet addresses are refused unless **Allow any address** is ticked. Don't forward the port on your router: use a VPN instead. Every request except the page itself needs the pairing key, and 20 wrong keys from one address in a minute lock it out for 5 minutes. The connection isn't encrypted on your home Wi-Fi; over Tailscale or WireGuard it is.
+
+> [!NOTE]
+> If the phone can't open the page, a firewall on the PC may be blocking the port: `sudo ufw allow from 192.168.0.0/16 to any port 8460 proto tcp`, and the same from `100.64.0.0/10` for Tailscale. The settings page shows this command with your port.
 
 ### SDRTrunk as a second receiver
 
@@ -924,7 +979,7 @@ With **Log and record what GQRX hears** on in Settings → GQRX, what the scan s
 
 ## 10. Transcription
 
-**View → Transcription…** shows what was said on each recorded call, newest at the top, as calls come in. It transcribes the MP3s from PC audio capture, so capture must be set up first (chapter 9).
+**View → Transcription…** shows what was said on each recorded call, newest at the top, as calls come in. It transcribes the MP3s from PC audio capture, so capture must be set up first (chapter 9). **View → Live Transcript** shows the latest calls in large type instead, in a panel that can float on top of other programs (*Live Transcript*, below).
 
 Transcription runs **on this computer, offline**, using the Whisper speech engine (faster-whisper). No audio leaves the PC, and there's no account or cost.
 
@@ -972,7 +1027,7 @@ How loud the recordings are makes a real difference to transcription: too quiet 
 
 ### Vocabulary
 
-List the names and words your agencies use, such as unit names, station names, streets and codes like 10-4. Whisper will then expect them. The call's channel, department and system names, and your unit names, are added automatically. **This makes the biggest difference to accuracy.**
+List the names and words your agencies use, such as unit names, station names, streets and codes like 10-4. Whisper will then expect them. The call's channel, department and system names, and your unit names, are added automatically, and so are the words learned for that talkgroup (*Learning from your corrections*, below). **This makes the biggest difference to accuracy.**
 
 ### The Transcription window
 
@@ -984,8 +1039,10 @@ List the names and words your agencies use, such as unit names, station names, s
 - **Search** covers the words said, as well as channel, talkgroup and unit.
 - **Only calls with speech** hides recordings where nothing was understood.
 - Double-click a call, or select it and press **▶ PLAY**, to listen.
-- Select a call to read it in large type below the list. Fix mistakes there and press **SAVE CORRECTION**; the model column then says *(corrected)*.
+- Select a call to read it in large type below the list. Fix mistakes there and press **SAVE CORRECTION**; the model column then says *(corrected)*. The Monitor learns from what you change (*Learning from your corrections*, below).
+- Words underlined in green were fixed by themselves, from your earlier corrections; the fixes are listed under the transcript. **LEARNED…** shows everything learned.
 - **TRANSCRIBE AGAIN** redoes one call, for example after changing the model or vocabulary.
+- Words the speech engine was unsure of are underlined (*Unsure words*, below). **SUGGEST CORRECTION** suggests corrections (*Suggested corrections*, below), also with the AI assistant off.
 - **EXPORT…** saves the current view as CSV, or as plain text with one line per call.
 - **Decode ten codes** shows the meaning of ten codes heard in a call under its transcript, using the list for that call's agency and your location (chapter 21), for example *10-50 B → Motor vehicle accident — B. Personal injury*. Hover over a transcript for which list each meaning came from.
 
@@ -1009,6 +1066,117 @@ One recording often holds several transmissions: the scanner stays on a talkgrou
 
 > [!NOTE]
 > The split is worked out by rules, without AI. A word or two at a change of speaker can land on the wrong side, and a very quick exchange can be missed. Two people on the same radio can't be told apart.
+
+### Live Transcript
+
+**View → Live Transcript → Show Live Transcript** (**Ctrl+Shift+L**) shows the latest transcripts in large type as they come in, so you can read what is said from across the room, or while you work in another program. It is a panel like LIVE MONITOR (chapter 4): it can sit in the main window, or float as its own window, which is how it starts.
+
+| Part | What it shows |
+|---|---|
+| **Title bar** | **LIVE TRANSCRIPT**, with **● RECEIVING** while the scanner is receiving and **● transcribing…** while a call is being transcribed. Its two buttons float or dock the panel, and hide it. |
+| **Each call** | A small line with the time, the channel or talkgroup and the unit names, then what was said in large type, split by speaker where the Monitor knows who was talking (*Who said what*, above). With **Ten codes decoded** ticked, their meanings follow underneath (chapter 21). |
+
+- The newest call is at the bottom, like subtitles (or at the top, in Settings), and older calls fade. When it opens it shows the day's last calls.
+- It keeps up to 200 of the day's calls. Once there are more than fit, a scroll bar appears: scroll back with it or the mouse wheel. While you are back, the panel stays where you are and shows how many newer calls wait (**▼ 3 newer**). Scroll to the newest, double-click, or right-click → **Back to the Newest Call** to follow new calls again.
+- It is drawn in the theme's own style (chapter 19): the orange elbow and bars of Starship console, a glowing CRT screen where each new call types out with a block cursor, under scanlines, the LCD case and display, the Neon tube, the Punk corner brackets, the Radar grid, the Field radio plate with its screws, the Nixie glow, the walnut and cream dial of the Vintage receiver, or the Glass cockpit bezel. The plain themes use their own colours and accent.
+- Right-click it for **Dock** or **Float**, **Stay on Top of Other Windows**, **Let Clicks Through**, **Larger Text**, **Smaller Text**, **Clear**, **Open Transcription Window…**, **Settings…** and **Hide**.
+
+#### As its own window
+
+Floating, the panel has no window frame: drag its title bar to move it, and the grip in the bottom-right corner to resize it. Its float button (or a double-click on the title bar) docks it in the main window, under the other panels rather than as one more tab; the same button floats it again. Where it was, and its size, are remembered.
+
+- **Stay on top of other windows** (on to begin with) keeps it above other programs, for example over a full-screen browser.
+- **Opacity** makes it partly see-through, so what is behind it shows.
+- **Let clicks through** (off to begin with) passes every click to the window behind it, like subtitles. It can't then be moved or right-clicked: turn it off again in **View → Live Transcript → Let Clicks Through**.
+
+> [!NOTE]
+> On KDE's Wayland session, KDE decides where a window opens and whether it may stay above others. If the Live Transcript doesn't stay on top, click it, press **Alt+F3** and choose **More Actions → Keep Above Others**, or make a window rule for it (**System Settings → Window Management → Window Rules**).
+
+#### Showing and hiding it
+
+- **View → Live Transcript → Show Live Transcript**, or its keyboard shortcut, **Ctrl+Shift+L** to begin with. The shortcut works while any Monitor window has the focus.
+- A **macro keypad** key: the action **Windows → Show / hide the Live Transcript** (chapter 18).
+- **From anywhere on the desktop:** the command `sds100-monitor --toggle-transcript` shows or hides it in the Monitor that is running (`--show-transcript` and `--hide-transcript` do one each). If the Monitor isn't running, it starts, with the panel shown. Give the command a global shortcut in KDE:
+  1. **System Settings → Keyboard → Shortcuts → Add New → Command or Script…**
+  2. Enter `sds100-monitor --toggle-transcript` as the command, then press the keys you want for it, for example Meta+T.
+
+  **COPY THE COMMAND**, in Settings → Live Transcript, copies it.
+
+#### Settings
+
+**Tools → Settings… → Transcription → Live Transcript** (also **Settings…** on the panel's right-click menu):
+
+| Setting | What it does |
+|---|---|
+| **Transcripts shown** | 1 to 12 calls (3 to begin with). |
+| **Newest** | **At the bottom (like subtitles)** or **At the top**. |
+| **Text size** | 60 to 300% of the theme's text size (130% to begin with). **Larger Text** and **Smaller Text** on the right-click menu change it too. |
+| **Time of the call**, **Channel or talkgroup**, **Unit names** | What the small line above each call shows. All on to begin with. |
+| **Ten codes decoded** | The meanings of the ten codes heard, as in the Transcription window. Off to begin with. |
+| **Calls with no speech** | Shows recordings where nothing was understood, as *(no speech)*. Off to begin with. |
+| **Clear the text after** | Empties the panel after so many seconds without a new transcript. **Never** to begin with. |
+| **Stay on top of other windows**, **Let clicks through**, **Opacity** | The panel as its own window, above. |
+| **Keyboard shortcut in the Monitor** | **Ctrl+Shift+L** to begin with. Type another, such as `Ctrl+Alt+Y`, or leave it empty for none. |
+
+### Unsure words
+
+The speech engine says how sure it is of every word. From version 1.2.14 that is kept with the transcript, and the words it was less sure of than **Unsure when the engine is less sure than** (50% to begin with) are marked:
+
+- in the Transcription window, with a wavy underline; hover over the transcript for how many there are;
+- in the Live Transcript, dimmer, with a dotted line under them.
+
+They are the words to check when you play the call. This needs no AI model; it is set in **Tools → Settings… → Transcription → AI assistant**. Calls transcribed before 1.2.14 have no word confidence: **TRANSCRIBE AGAIN** (or **TRANSCRIBE THIS DAY → ALL AGAIN**) gives it. A transcript you corrected isn't marked.
+
+### AI assistant
+
+The AI assistant is a language model that reads transcripts and writes for you. It is off to begin with.
+
+| What it does | Where |
+|---|---|
+| **Incident summary** | **AI SUMMARY** in **History → Incidents…** (chapter 12): a few sentences on the incident selected, saying what happened, where, which units responded and how it ended, when the calls say so. |
+| **The day in words** | A paragraph at the top of each finished day's daily report (chapter 22). |
+| **Suggested corrections** | **SUGGEST CORRECTION** in the Transcription window: what the assistant thinks was misheard, added to the Monitor's own checks (below). |
+
+It is told to use only what is in the calls and figures it is given, and never to invent units, places or outcomes, but it can still be wrong, as the transcripts can. Check it against what you hear.
+
+#### Where it runs
+
+Choose in **Tools → Settings… → Transcription → AI assistant**, **Assistant**:
+
+- **On this PC (Ollama).** Ollama is a free program that runs AI models on this computer; nothing leaves it.
+  1. Install Ollama by running `curl -fsSL https://ollama.com/install.sh | sh` in a terminal (**COPY THE INSTALL COMMAND** copies it).
+  2. Press **DOWNLOAD MODEL**, once. The model to begin with, **llama3.2:3b**, is about 2 GB and suits a laptop. A larger model named in **Model** writes better and more slowly.
+  3. Press **CHECK OLLAMA**, then **TEST**.
+
+  A model on a laptop's processor takes from about ten seconds to a minute or two for an answer. **Wait for an answer up to** (240 seconds to begin with) is how long the Monitor waits.
+- **Cloud: Claude (Anthropic).** Enter an API key from console.anthropic.com in **API key**; **Model** is *claude-haiku-5-5* to begin with. It is faster and writes better than a small model on a laptop, but each request costs a little (billed to your Anthropic account) and needs the internet. The Monitor asks before it uses the cloud the first time.
+
+> [!CAUTION]
+> With the cloud assistant, the transcripts it summarizes or corrects, and the day's figures and incident headlines, are sent to Anthropic. No audio is sent. Laws on sharing what you hear on a scanner differ from place to place; with Ollama nothing leaves your PC.
+
+- The assistant answers one request at a time, in the background; the Monitor carries on meanwhile. The day's summary waits until no call is waiting to be transcribed.
+- Everything it writes is kept in `~/SDS100Monitor/ai/` (chapter 27).
+
+#### Suggested corrections
+
+Select a call in the Transcription window and press **SUGGEST CORRECTION**. Two kinds of correction are suggested:
+
+- **The Monitor's own checks**, with or without the AI assistant: unit call signs said in words that are one of your unit names (*engine twelve* → *Engine 12*, *ladder one two* → *Ladder 12*), and words close to a word in your **Vocabulary** (Settings → Transcription) or a unit name (*Pleasantberg* → *Pleasantburg*). Words the speech engine was unsure of get a looser match. Name your units and fill in the Vocabulary, and these find more.
+- **The AI assistant's**, when it is on: it is given the transcript, the call's channel, your unit names, the Vocabulary, your ten codes and the words the speech engine was unsure of, and lists what it thinks was misheard, for example *on seen* → *on scene*. A change it suggests is used only where those words really are in the transcript.
+
+A window shows the original and the suggestion side by side, with the changed words marked, and lists each change and where it came from. **USE THIS** saves the suggestion as a correction, as **SAVE CORRECTION** does; **Cancel** changes nothing. Every suggestion, used or not, is kept with the original in `~/SDS100Monitor/ai/corrections.json`.
+
+### Learning from your corrections
+
+Whisper itself doesn't change, but the Monitor learns from the transcripts you correct: with **SAVE CORRECTION**, a suggested correction you used (**USE THIS**), or Incidents → **Edit Transcript**. Nothing is sent anywhere. It is on to begin with; Settings → Transcription → **Learning** has the choices.
+
+- **Word fixes.** The words you changed are compared with what Whisper wrote, for example *pleasant berg* → *Pleasantburg*. Once you have made the same fix twice (**Make a fix by itself once you have made it**, 0 for never), it is made by itself on new calls. Those words are underlined in green in the Transcription window and listed under the transcript. Change one back and save, and that fix stops. Not learned: fixes of only common words (*to* → *two*), changes of capitals or punctuation, words added or removed, and a transcript written anew.
+- **Helping Whisper hear it right.** The words you corrected to, and the names each talkgroup uses, are given to Whisper for that talkgroup, ahead of your Vocabulary, so it expects them. A talkgroup's names are the capitalised words Whisper was at least 85% sure of (street, place and unit names, such as *Pelham Road* or *Medic 7*), given to Whisper once heard three times. Fire dispatch gets its streets, the sheriff its own names. Calls transcribed from now on benefit; **TRANSCRIBE AGAIN** uses them for older calls.
+- **What it has learned.** **WHAT IT HAS LEARNED…** (Settings → Learning), or **LEARNED…** in the Transcription window, has two lists. **Word fixes** shows each fix, how often you made it, how often it was made by itself and whether it is on; **TURN OFF**, **DELETE**, or type a fix yourself and press **ADD**. **Names by talkgroup** shows the names heard on each talkgroup and which are given to Whisper; **DELETE** removes a wrong one.
+- **Training set.** Each corrected call's recording and text are kept in `~/SDS100Monitor/training/`: the MP3s in `audio/` and the text in `metadata.csv` (columns file_name, transcription, original, start, channel, model), the layout Whisper fine-tuning tools read. They stay when old recordings are deleted. Teaching Whisper itself takes a graphics card and many hours of corrected calls, so it isn't done in the Monitor; the set is ready if you want to some day. Turn off **Keep each corrected call's recording and text** to stop collecting; **OPEN THE TRAINING FOLDER** shows it.
+
+> [!TIP]
+> The more you correct, the better it gets. A few minutes correcting the names your agencies use most (streets, units, places) pays back on every call after.
 
 ### Files
 
@@ -1235,6 +1403,8 @@ When it's done, the Monitor says how many recordings were included (calls from b
 
 > [!CAUTION]
 > A package holds the recordings and transcripts of real radio traffic and your own notes. Think about who you send it to; laws on sharing what you hear on a scanner differ from place to place.
+
+**AI summary.** With the AI assistant on (chapter 10), **AI SUMMARY** writes a few sentences on the incident selected: what happened, where, which units and how it ended. The summary shows above the tabs, with the model that wrote it, is kept, and goes into **EXPORT INCIDENT…**. **AI SUMMARY AGAIN** writes a new one, for example after you fixed the incident.
 
 **Notes.** Right-click an incident → **Note…** to write your own note. It shows under the headline, in the **Notes** column, in **EXPORT INCIDENT…** and in the daily report, and Search finds it. **Undo My Changes to This Incident** leaves your note alone.
 
@@ -1741,7 +1911,7 @@ Each key or knob action can be set to:
 - **Audio:** volume up/down, mute, squelch up/down, recording on the scanner, PC audio capture on/off.
 - **Scanner keys:** any scanner key, including the knob ◀ / push / ▶, and FUNC combinations (attenuator, IF Exchange, display, priority, search keys, FUNC + hold 4/9/REPLAY).
 - **Waterfall** controls.
-- **Windows:** open the waterfall, Scanner Screen or Analyze; bring SDS100 Monitor to the front.
+- **Windows:** open the waterfall, Scanner Screen or Analyze; bring SDS100 Monitor to the front; show or hide the Live Transcript (chapter 10). The keypad works with another program in front, so a key can bring the Live Transcript up over it.
 - **Connection:** connect or disconnect.
 
 **Default actions:**
@@ -1771,6 +1941,18 @@ When you press a keypad key, the window highlights its row and shows what was se
 
 **Tools → Settings… → Appearance** changes how the program looks. Changes apply to every open window when you press **Apply** or **Save**, and are remembered.
 
+### Profiles
+
+An **appearance profile** keeps everything on this page under a name: theme mode, accent, text size, scanlines, full screen, the title bar and both fonts. Make one for each way you use the Monitor, for example *Night desk*, *Big screen* or *Daytime*.
+
+| Button | What it does |
+|---|---|
+| **LOAD** | Uses the chosen profile straight away, and the page shows its settings. |
+| **SAVE AS…** | Saves what the page shows (also changes not yet applied) under a name; using an existing name replaces that profile. |
+| **DELETE** | Deletes the chosen profile (asks first). |
+
+**View → Appearance Profile** lists the profiles, the one in use ticked, to switch with one click, and has **Save Current Appearance As…** and **Appearance Settings…**. A profile with a font that isn't installed on this PC keeps it, marked *(not installed)*, and the desktop's font is used meanwhile. Profiles are kept with the settings, so **Back Up Settings and Data** (chapter 27) includes them.
+
 ### Mode
 
 | Mode | Description |
@@ -1779,10 +1961,91 @@ When you press a keypad key, the window highlights its row and shows what was se
 | **Light** | Light backgrounds with dark text. Status colours are darker shades, so they stay readable. |
 | **System (follow KDE)** | Light or Dark to match your KDE colour scheme. The program checks KDE's settings every few seconds, so switching KDE between Breeze and Breeze Dark switches SDS100 Monitor too. |
 | **Night (red)** | Everything in dim shades of red, including charts, the Scanner Screen mirror and the waterfall, to keep your night vision. Things are told apart by brightness instead of colour. |
+| **Starship console** | A starship-console look: black panels, warm peach text, orange tabs and menu highlights, and buttons as rounded pills in pastel colours with black text. The main window gets a frame with shortcut blocks (below). |
+| **CRT (green)**, **CRT (amber)** | An old terminal: a black screen in one phosphor colour, a terminal font, outlined square buttons, and the selected tab and pressed buttons in inverse video. Strictly monochrome: status colours, coloured buttons, the Scanner Screen mirror and the waterfall are shades of the phosphor too. Faint scanlines over the main window (below). |
+| **LCD** | An unlit grey-green LCD with dark segment-style text. Buttons and tabs are dark keys with light text. |
+| **Neon** | 80s neon: deep purple panels, near-white text, hot pink tabs and saturated buttons with neon borders. |
+| **Punk** | A blue-green sci-fi HUD: near-black teal panels, pale green text, bright green tabs with dark text, neon green and cyan with electric blue. |
+| **Radar** | A radar console: dark olive-green panels, pale green text, bright green tabs. |
+| **Field radio (olive)** | A military field radio: olive drab panels, khaki text, amber tabs and readouts. |
+| **Field radio (coyote)** | The same field radio in coyote brown: dark brown panels, sand text, amber tabs and readouts. |
+| **Nixie** | Nixie tubes: warm black panels and glowing orange text. |
+| **Vintage receiver** | A 1960s receiver: cream panels, dark brown text, brass tabs, dark buttons with cream text. |
+| **Glass cockpit** | Aircraft displays: black panels, white text, cyan for what's selected, magenta lines. |
+
+### The frames
+
+Each framed mode puts a frame of its own around the main window, with the title, the link state, a readout (the time, UTC, the year and day of the year, and **RX**, the reception count from the statistics panel) and shortcuts that open the **WATERFALL** (chapter 8), the Scanner **SCREEN** (chapter 6), **ANALYZE** (chapter 15) and **SETTINGS**. The frame has margins of its own, so nothing in the window is covered or squeezed. Dialogs and the other windows take the colours only.
+
+| Mode | The frame |
+|---|---|
+| **Starship console** | A starship console: an elbow and bar across the top with the title, a column of coloured blocks down the left with the readout under them, and an elbow and bar along the bottom. |
+| **CRT** | An old terminal: a rounded screen bezel, a status line across the top (the title with a cursor, `[ONLINE]`, the readout) and a row of `[WATERFALL] [SCREEN] [ANALYZE] [SETTINGS]` keys along the bottom. The link types out like terminal output, a character at a time, with a block cursor that blinks after it; each new state types out again, and `[RECEIVING]` stays in inverse video while the scanner receives. A key turns inverse under the mouse. |
+| **LCD** | A scanner-style device: a dark case, an LCD display strip across the top (the title, a link LED and the readout in segment digits) and a row of rubber keys along the bottom. |
+| **Neon** | 80s synthwave: a rounded sunset banner across the top (title, link pill, readout), a glowing pink outline round the window, and a perspective-grid strip along the bottom with neon pill buttons. |
+| **Punk** | A sci-fi HUD: the title in circled letters, the readout top right, a column of square tiles down the left (link first), a chamfered glowing outline round the window and a tick ruler along the bottom. |
+| **Radar** | A round radar scope with a turning sweep at the top left, the link and shortcuts as buttons under it, the title and readout across the top, and a thin outline with corner marks. |
+| **Field radio** | An olive (or coyote brown) metal case with screws in the corners: a stencilled title, a link lamp and an amber readout window along the top, toggle switches for the shortcuts along the bottom. |
+| **Nixie** | The clock in glowing nixie tubes across the top, with the title, a neon link bulb and the rest of the readout; the shortcuts as glass capsules along the bottom. |
+| **Vintage receiver** | A walnut case: a pilot lamp, a brass nameplate and the readout across the top; a slide-rule dial (25–1300 MHz, marked *Megacycles*) whose red needle follows the frequency being received, and brass knobs for the shortcuts. |
+| **Glass cockpit** | A dark bezel: an annunciator strip across the top (the title, a boxed **LINK** annunciator and the readout), a signal-strength tape down the left that follows the RSSI, and softkeys along the bottom. |
+
+The link shows **OFFLINE**, **ONLINE** or **RECEIVING**; hover over a shortcut for what it does. In a short or narrow window the last shortcuts are left out rather than shrunk (Analyze first, then Screen, Waterfall and Settings), and so is the title or part of the readout. The text size setting applies to the frame too.
+
+The **Live Transcript** (chapter 10) is drawn in the same style, docked and as its own window: in the CRT modes its newest call types out with a block cursor, under scanlines.
+
+SDS-Manager (0.1.43 or later) has the same themes and frames, and can follow the Monitor's theme (its **Settings → Appearance → Use SDS100 Monitor's theme**).
+
+Each frame uses its own font, the first one installed from its list, on the frame, menus, tabs and headings (in Starship console also on buttons):
+
+| Mode | Fonts |
+|---|---|
+| **Starship console** | **Antonio**, Oswald, Bebas Neue, Roboto Condensed, Liberation Sans Narrow, DejaVu Sans Condensed |
+| **CRT** | **VT323**, IBM Plex Mono, Share Tech Mono, Terminus, DejaVu Sans Mono |
+| **LCD** | **SDS Segment**, which comes with the Monitor (below) |
+| **Neon** | **Orbitron**, Audiowide, Michroma, Exo 2 |
+| **Punk** | **Share Tech Mono**, OCR A Extended, Orbitron, DejaVu Sans Mono |
+| **Radar** | **Share Tech Mono**, IBM Plex Mono, DejaVu Sans Mono |
+| **Field radio** | **Stardos Stencil**, Allerta Stencil, Black Ops One, DejaVu Sans Condensed |
+| **Nixie** | **Nixie One**, Josefin Sans, DejaVu Sans |
+| **Vintage receiver** | **Playfair Display**, Libre Baskerville, DejaVu Serif |
+| **Glass cockpit** | **B612** (made for aircraft displays), B612 Mono, DejaVu Sans Condensed |
+
+The fonts in bold look most like the real thing. They are free (Antonio, VT323, Orbitron, Share Tech Mono, Stardos Stencil, Nixie One, Playfair Display and B612 from Google Fonts); to install one for yourself, put its `.ttf` files in `~/.local/share/fonts` and start the Monitor again.
+
+**SDS Segment** is a 7-segment style font made for the Monitor and installed with it, in the program's `fonts` folder, so there is nothing to install. Digits are 7-segment; letters use 14-segment shapes, so every letter is readable. In the LCD mode it is used on the frame, menus, tabs, headings, buttons, the status line and the Scanner Information panel; tables and long text keep the normal font so they stay easy to read.
+
+### Scanlines
+
+In the CRT modes faint horizontal lines are drawn over the main window, like an old monitor. Untick **Scanlines in the CRT themes** in **Tools → Settings… → Appearance** to turn them off. They don't affect clicking or typing.
 
 ### Accent
 
-**Blue** (the original), **Red**, **Green**, **Amber**, **Purple** or **Teal**. The accent colours tabs, menu highlights, splitters, the blue buttons and the slight tint of the backgrounds. Accent buttons keep the brightness of the blue they replace, so white text on them stays readable. Accents don't apply in Night mode.
+**Blue** (the original), **Red**, **Green**, **Amber**, **Purple** or **Teal**. The accent colours tabs, menu highlights, splitters, the blue buttons and the slight tint of the backgrounds. Accent buttons keep the brightness of the blue they replace, so white text on them stays readable. Accents don't apply in Night or the framed modes (Starship console, CRT, LCD, Neon, Punk, Radar, Field radio, Nixie, Vintage receiver, Glass cockpit), which have colours of their own.
+
+### Window
+
+**Full screen** (**F11**, or **View → Full Screen**) makes the main window fill the screen; F11 again goes back.
+
+**Show the title bar** (**Ctrl+Shift+T**, or **View → Show Title Bar**) turns the window's title bar off or on. Without it:
+- drag the menu bar's empty space, or the theme's frame, to move the window;
+- double-click the menu bar's empty space to maximize the window or put it back;
+- drag the grip in the bottom-right corner to resize it.
+
+Both are also in **Tools → Settings… → Appearance → Window**, and both are remembered for next time.
+
+### Fonts
+
+**Tools → Settings… → Appearance → Fonts** chooses the program's fonts:
+
+| Setting | Used for |
+|---|---|
+| **Font** | The whole program: menus, panels, buttons, tables, and drawn text such as charts, graph labels and the waterfall's scale. |
+| **Fixed-width font** | The Scanner Screen mirror, the Command Console and the transcription engine log. Only fixed-width fonts are listed. |
+
+**System default** (the default for both) uses your desktop's fonts, as before: on KDE, **System Settings → Text & Fonts** (usually Noto Sans), and the system's Monospace font. The lists show the fonts installed on your PC; to add one, put its `.ttf` or `.otf` files in `~/.local/share/fonts` and start the Monitor again. Changes apply to every open window when you press **Apply** or **Save**, and are remembered.
+
+Sizes still come from **Text size** (below). The framed modes keep their own fonts on their frame, menus, tabs and headings; your font is used everywhere else. Saved reports (HTML and PDF) keep Noto Sans.
 
 ### Text size
 
@@ -1790,10 +2053,10 @@ When you press a keypad key, the window highlights its row and shows what was se
 
 ### What stays the same
 
-- **Status colours** keep their meaning in every theme: green is good or active, amber a warning or recent, red bad or encrypted, cyan a control channel or information.
-- **Coloured action buttons** (START, STOP, AVOID…) keep their colours and white text.
-- The **Scanner Screen** mirror keeps the scanner's own display colours, except in Night mode.
-- The **waterfall** keeps its signal-strength colour scale, except in Night mode.
+- **Status colours** keep their meaning in every theme except the CRT ones: green is good or active, amber a warning or recent, red bad or encrypted, cyan a control channel or information. CRT (green) and CRT (amber) are strictly monochrome, so there the words carry the meaning.
+- **Coloured action buttons** (START, STOP, AVOID…) keep their colours and white text. In Starship console mode they are lighter shades of the same colours, with black text; in CRT dark shades of the phosphor with phosphor text, in LCD dark keys with light text, and in Neon and Punk saturated with white text.
+- The **Scanner Screen** mirror keeps the scanner's own display colours, except in Night mode and the CRT modes.
+- The **waterfall** keeps its signal-strength colour scale, except in Night mode (black to red) and the CRT modes (black to the phosphor colour).
 
 > [!NOTE]
 > Lines already in a log window (such as the Command Console) are recoloured when you change theme; it can take a moment with a long log.
@@ -1916,6 +2179,8 @@ Choose **Report: Day** and the day at the top. **SAVE PDF…** and **SAVE HTML�
 
 **Automatic reports:** in **Tools → Settings… → Reports** (**SETTINGS…** in the report window), tick **Each finished day's report as PDF**, **as HTML** or both. After midnight each finished day's report is saved to `~/SDS100Monitor/reports/daily_report_YYYY-MM-DD.pdf` (or `.html`). If the program was closed for a while, it catches up on the last 7 days. **OPEN REPORTS FOLDER** shows them.
 
+**The day in words.** With the AI assistant on (chapter 10) and **Write a summary of each finished day for its report** ticked (on to begin with), each finished day gets a paragraph at the top of its report, after the Summary: how busy it was compared with normal, the notable incidents and anything unusual, written from the report's own figures and headlines. It is written after midnight, when no call is waiting to be transcribed, and saved reports of that day are made again with it. **AI SUMMARY**, at the top of the report window, writes one (again) for the day shown.
+
 **Listening** is how long the Monitor was reading the scanner that day, and when, for example *18 h 20 min (00:00–02:10, 06:05–23:59)*. The Monitor notes each minute it reads the scanner in `~/SDS100Monitor/coverage/`, so a quiet day can be told from a day it was off. Days before version 1.1.87 have no record; the report then says in how many hours calls were heard.
 
 **Compared with normal** counts the calls in the hours the Monitor was listening (hours with at least 30 minutes of listening) and compares them with the same number of hours on the previous 28 days, for example *busier than usual: 1,240 calls in the hours listened to, usually about 980*. It needs 5 days of history first.
@@ -1975,15 +2240,15 @@ The program also checks quietly 20 seconds after it starts. If there's an update
 
 ## 24. Testing the program
 
-SDS100 Monitor comes with its own automated tests, about 500 of them, which check that its parts still work: the windows and the Settings window, the connection, push updates against a simulated scanner, the SDS200 network connection against a simulated SDS200, the battery reading, reception logging, transcripts, Weather and Tone-Out alerts (all the way to the desktop and phone), GPS, alerts and search, themes, ten codes, reports, the update check and the install scripts. To run them:
+SDS100 Monitor comes with its own automated tests, about 670 of them, which check that its parts still work: the windows and the Settings window, the connection, push updates against a simulated scanner, the SDS200 network connection against a simulated SDS200, the battery reading, reception logging, transcripts, the Live Transcript, unsure words and the AI assistant (against a stand-in for Ollama and Claude), Weather and Tone-Out alerts (all the way to the desktop and phone), the phone remote (its pairing, controls and audio stream), GPS, alerts and search, themes (including the readability of every colour in the framed themes), ten codes, reports, the update check and the install scripts. To run them:
 
 `bash /opt/sds100-monitor/run_tests.sh`
 
-(or `bash run_tests.sh` in a folder install). It takes under a minute. Add `-v` to list each test by name. It ends with **OK**, or lists what failed.
+(or `bash run_tests.sh` in a folder install). It takes a minute or two. Add `-v` to list each test by name. It ends with **OK**, or lists what failed.
 
-- The tests never touch your real reception history, settings or scanner. Every test works in its own throw-away home folder, and no serial port is opened. The network tests talk to a simulated SDS200 on this PC (`127.0.0.1`) only.
+- The tests never touch your real reception history, settings or scanner. Every test works in its own throw-away home folder, and no serial port is opened. The network tests talk to a simulated SDS200 and the phone remote on this PC (`127.0.0.1`) only.
 - Most tests run on a stand-in for Qt, so they run anywhere.
-- With PyQt6 installed (it is with the package), more tests start the **real program on the real Qt**, invisibly. One triggers every menu command, opens every window and switches themes; another starts and closes the program, and fails on any crash.
+- With PyQt6 installed (it is with the package), more tests start the **real program on the real Qt**, invisibly. One triggers every menu command, opens every window and switches themes, including drawing each theme frame and the CRT scanlines, clicking the frame's blocks, and drawing the Live Transcript in every theme, floating and docked; another starts and closes the program, and fails on any crash.
 
 > [!TIP]
 > Run the tests after installing a new version, and on a new computer such as a Raspberry Pi. If anything fails, include the output when you report it.
@@ -2014,7 +2279,7 @@ Use **Raspberry Pi OS 64-bit, with desktop** (Bookworm or newer), on a good micr
 
 3. Download `sds100-monitor_<version>_all.deb` on the Pi (from the releases page in its web browser, or copy it over), and install it in a terminal, in the folder you downloaded it to:
 
-   `sudo apt install ./sds100-monitor_1.2.0_all.deb`
+   `sudo apt install ./sds100-monitor_1.2.16_all.deb`
 
    The package is the same one as for a PC: it's pure Python, marked *all* for every processor.
 
@@ -2144,6 +2409,9 @@ All data is kept in your home folder, mostly under `~/SDS100Monitor`. Everything
 | `~/SDS100Monitor/mode_alerts/mode_alerts_YYYY-MM-DD.csv` | Weather and Tone-Out alerts (chapter 20) |
 | `~/SDS100Monitor/mode_alerts/problems.log` | Why a Weather or Tone-Out alert wasn't shown or sent (chapter 20) |
 | `~/SDS100Monitor/ten_codes.json` | Your ten-code lists (chapter 21) |
+| `~/SDS100Monitor/ai/` | What the AI assistant wrote: incident and day summaries, and suggested corrections with their originals (chapter 10) |
+| `~/SDS100Monitor/learning/learned.json` | Word fixes and talkgroup names learned from your corrections (chapter 10) |
+| `~/SDS100Monitor/training/` | Corrected calls kept as a training set: `audio/` and `metadata.csv` (chapter 10) |
 | `~/SDS100Monitor/incident_edits.json` | Your fixes, types and notes for incidents (chapter 12) |
 | `~/SDS100Monitor/alerts/alerts_YYYY-MM-DD.csv` | Every alert given, for the daily report (chapter 22) |
 | `~/SDS100Monitor/coverage/coverage_YYYY-MM-DD.csv` | The minutes the Monitor was reading the scanner (chapter 22) |
@@ -2158,7 +2426,7 @@ All data is kept in your home folder, mostly under `~/SDS100Monitor`. Everything
 | `~/SDS100Monitor/storage_log.csv` | Every file removed by the storage rules (Storage, below) |
 | `~/SDS100Monitor/backups/` | Backups made with Tools → Back Up Settings and Data…, and *Before restore* copies |
 | `~/SDS100Monitor/sounds/` | Your own alert sounds, when a restore put them here |
-| `~/.config/SDS100Monitor/` | Program settings: everything in Tools → Settings…, window layout, alert rules |
+| `~/.config/SDS100Monitor/` | Program settings: everything in Tools → Settings… (including the phone remote's pairing key, the Live Transcript and the AI assistant with its Claude API key), window layout, alert rules |
 | `/opt/sds100-monitor/` | The installed program (package); `/usr/bin/sds100-monitor` starts it |
 | `~/SDS100Monitor-<version>/` | A folder install (older versions, or without the package) |
 
@@ -2199,7 +2467,7 @@ The history, unit IDs, transcripts and other logs are small, and statistics, Act
 Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is offered, or pick a USB stick to take it to another computer. The transcription engine isn't included; install it again with **INSTALL ENGINE** (chapter 10).
 
 > [!CAUTION]
-> A backup holds your settings as they are, including the passwords and tokens for phone alerts and Rdio Scanner. Keep it somewhere private.
+> A backup holds your settings as they are, including the passwords and tokens for phone alerts and Rdio Scanner, the phone remote's pairing key and the AI assistant's Claude API key. Keep it somewhere private.
 
 **Tools → Restore Settings and Data…** puts a backup back:
 1. Choose the backup. The window shows when it was made and by which version, and the parts it holds.
@@ -2225,6 +2493,10 @@ Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is o
 **The connection keeps dropping.** Try another USB port or cable, and avoid unpowered hubs. With **Reconnect automatically** ticked (Settings → Connection), the program reconnects by itself, even if the port name changes.
 
 **SDS200 on the network: *No answer from …*.** Check the address on the scanner, that the PC and the scanner are on the same network, and that UDP port 50536 isn't blocked by a firewall on the PC. Try `ping` with the scanner's address first.
+
+**The phone remote doesn't open on the phone.** Check that **Turn on the phone remote** is ticked and applied in **Tools → Phone Remote…**: the page's status line says *Listening on port 8460*. The phone must be on the same network as the PC, or have Tailscale on. A firewall on the PC can block the port: `sudo ufw allow from 192.168.0.0/16 to any port 8460 proto tcp`, and the same from `100.64.0.0/10` for Tailscale. If the phone shows *Pair this phone*, the key was changed with NEW KEY… or the phone uses another address: scan the QR code again.
+
+**The phone remote's LISTEN plays nothing.** Turn on PC audio capture in the Scanner Control panel (chapter 9); the page says so when it is off. Check that **Let phones listen to the PC audio capture** is ticked. If the sound stops when the phone's screen turns off, keep the page open and in front.
 
 **I can't find a setting that used to be in a menu or window.** Since version 1.2.0 every setting is in **Tools → Settings…** (Ctrl+,); chapter 4 lists the pages. Windows that had settings have a **SETTINGS…** button that opens their page.
 
@@ -2272,6 +2544,20 @@ Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is o
 
 **Transcripts are poor.** Add your agencies' unit names, streets and codes to **Vocabulary**. Try a larger model if your PC can handle it. Digital voice and weak signals transcribe less well.
 
+**The Live Transcript stays empty.** It shows calls once they are transcribed. When transcription is off, it says so: turn on **Transcribe new calls** in the Transcription window. Check that PC audio capture records calls (chapter 9). Calls where nothing was understood are left out unless **Calls with no speech** is ticked in **Settings → Live Transcript**, and **Clear the text after** empties it after a quiet spell.
+
+**The Live Transcript can't be moved or clicked, or doesn't stay on top.** **Let Clicks Through** is on: turn it off in **View → Live Transcript**. On KDE's Wayland session, KDE decides whether a window may stay above others: click the panel, press **Alt+F3** and choose **More Actions → Keep Above Others**, or make a window rule for it (chapter 10).
+
+**The Live Transcript's shortcut does nothing in another program.** **Ctrl+Shift+L** works while a Monitor window has the focus. To show or hide it from anywhere, give `sds100-monitor --toggle-transcript` a global shortcut in KDE, or use a macro keypad key (chapter 10).
+
+**The AI assistant says Ollama isn't running.** Install Ollama (chapter 10), or start it with `ollama serve`. Ollama installs itself as a service that starts with the PC; `systemctl status ollama` shows whether it runs. **CHECK OLLAMA** in Settings → AI assistant says whether the model is downloaded.
+
+**An AI summary takes a long time, or the PC is slow meanwhile.** A model on a laptop's processor is slow, and uses the processor fully while it writes. Use the smallest model (*llama3.2:3b*), raise **Wait for an answer up to**, or use the cloud assistant. The day's summary is written when no call is waiting to be transcribed.
+
+**The cloud assistant answers *401* or *invalid x-api-key*.** Check the API key in Settings → AI assistant, and that your Anthropic account has credit.
+
+**No words are underlined.** Only calls transcribed with version 1.2.14 or later have word confidence: press **TRANSCRIBE AGAIN**. Check **Mark them in the Transcription window and the Live Transcript** in Settings → AI assistant.
+
 ### Starting, closing and installing
 
 **The program sometimes crashes as it starts** (segmentation fault; the system's crash report mentions PipeWire). That was a fault in Qt 6.10's new PipeWire audio backend. Since version 1.1.55 the program uses Qt's PulseAudio backend, which PipeWire also serves. Update to the current version.
@@ -2293,6 +2579,8 @@ Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is o
 **The GPS port won't open.** Add yourself to `dialout` as above. For a phone, check that it's on the same Wi-Fi as the PC, and that the port number matches.
 
 **The window layout is a mess.** Use **View → Return all panels to tabs**.
+
+**A theme frame's text looks wide or plain.** None of the fonts that theme looks for is installed. Install the first one in its list (chapter 19; for example Antonio, VT323 or Orbitron, free from Google Fonts): put its `.ttf` files in `~/.local/share/fonts` and start the Monitor again.
 
 **Aircraft (ADS-B) says readsb wasn't found.** Check that readsb is running (`systemctl status readsb`) and that `/run/readsb/aircraft.json` exists. With a different program or location, enter the path or tar1090's address in **Source**, in Settings → Aircraft (ADS-B).
 

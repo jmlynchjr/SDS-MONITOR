@@ -50,7 +50,8 @@ class OneMonitorTests(unittest.TestCase):
         self.assertTrue(mon.INSTANCE_SERVER.startswith("sds100-monitor-"))
         source = open(mon.__file__, encoding="utf-8").read()
         self.assertIn("QApplication.setDesktopFileName(APP_ID)", source)
-        self.assertIn("bring_forward_running()", source)
+        self.assertIn("bring_forward_running(", source)
+        self.assertIn('message=f"transcript {transcript_command}"', source)   # 1.2.12
 
 
 class ReloadTests(unittest.TestCase):

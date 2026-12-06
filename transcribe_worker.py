@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 J. Lynch. See LICENSE.
-"""Speech-to-text worker for SDS100 Monitor (v1.2.0).
+"""Speech-to-text worker for SDS100 Monitor (v1.2.16).
 
 Runs under the transcription engine's own Python (a virtual environment with
 faster-whisper installed), so the Monitor itself needs nothing extra.
@@ -11,7 +11,7 @@ Talks to the Monitor with one JSON object per line:
   stdout  {"type": "status", "text": "…"}
           {"type": "ready", "device": "cpu", "compute": "int8", "model": "small.en"}
           {"type": "result", "id": 7, "text": "…", "seconds": 1.4, "language": "en",
-           "words": [[0.62, 0.9, " Engine"], …]}   (v1.1.105: seconds into the recording, for who-said-what)
+           "words": [[0.62, 0.9, " Engine", 0.98], …]}   (v1.1.105: seconds into the recording, for who-said-what)
           {"type": "error", "id": 7, "error": "…"}
           {"type": "fatal", "error": "…"}            (then exits)
           {"type": "idle_exit"}                      (unloaded after --idle-exit seconds, exits 0)
@@ -181,7 +181,8 @@ def clean(segments, stats=None):
         # A repetition loop the engine couldn't get out of even after retrying (v1.1.115)
         if getattr(seg, "compression_ratio", 0) > 2.4:
             continue
-        seg_words = cut_loops([[round(w.start, 2), round(w.end, 2), w.word]
+        seg_words = cut_loops([[round(w.start, 2), round(w.end, 2), w.word,
+                                round(float(getattr(w, "probability", 1.0) or 0.0), 3)]     # v1.2.14: how sure
                                for w in (getattr(seg, "words", None) or [])])
         if seg_words:
             text = "".join(w[2] for w in seg_words).strip()

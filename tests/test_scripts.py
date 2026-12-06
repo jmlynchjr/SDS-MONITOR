@@ -16,7 +16,8 @@ VERSION = mon.VERSION
 
 
 def run(script, home, *args, answer=None):
-    env = dict(os.environ, HOME=str(home))
+    # 1.2.13: no package here, whatever is installed in /opt on this PC
+    env = dict(os.environ, HOME=str(home), SDS100_MONITOR_DEB_DIR=str(Path(home) / "no-package-here"))
     return subprocess.run(["bash", str(script), *args], input=answer, capture_output=True, text=True,
                           env=env, timeout=60)
 
