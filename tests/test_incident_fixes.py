@@ -232,7 +232,13 @@ class WindowTests(Base):
         self.assertEqual(sorted(win.incidents, key=lambda i: i["start"])[0]["summary"]["headline"],
                          "Structure fire")
         fire = sorted(win.incidents, key=lambda i: i["start"])[0]
-        with mock.patch.object(mon.QInputDialog, "getItem", side_effect=lambda *a, **k: (a[3][0], True)):
+        class Pick:                                    # v1.2.18: the searchable incident picker
+            def __init__(self, parent, incidents, *a, **k):
+                self.chosen = [incidents[0]]
+
+            def exec(self):
+                return True
+        with mock.patch.object(mon, "IncidentPickDialog", Pick):
             win.merge_with(fire)
         self.assertEqual(len(win.incidents), 1)
 

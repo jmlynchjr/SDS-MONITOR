@@ -2,6 +2,46 @@
 
 Newest first. Versions before 1.1.47 were tested by hand on a real SDS100; from 1.1.47 on, every version also passes the automated tests.
 
+## v1.2.20: Network audio from a relay such as MediaMTX
+
+- **Stream takes a full address.** In Settings → PC audio capture, *Stream* used to be only the stream's name on the SDS200: the Monitor always put it after `rtsp://<scanner's address>:554/`, so an address typed there (a MediaMTX relay on port 8554, say) never reached the relay. Now a full `rtsp://` address in *Stream* is used as it is, with any server and port, for example `rtsp://192.168.0.2:8554/sds200`. A plain name (*au:scanner.au*) still goes to the SDS200 as before.
+- With a full address, the SDS200's IP at the top isn't needed for network audio (the scanner can still be connected over the network or USB for control).
+- Messages name the relay and its port (*The RTSP server at 192.168.0.2:8554 refused the audio connection…*) instead of telling you to switch the scanner off and on, and a relay's *400 Bad Request* no longer switches the Transport to the built-in client.
+- No UDP-port firewall hint with Transport → *ffmpeg, TCP*, which doesn't use those ports.
+- For a relay, choose Transport → **ffmpeg, TCP**.
+
+## v1.2.19: Phone remote keeps playing with the phone locked
+
+- **Listening with the screen locked (iPhone).** The phone page has a new **Mode** choice under LISTEN. *Keeps playing when locked* plays the audio as an ordinary MP3 stream, the way ProScan does, so it carries on when you lock the phone or it locks by itself, and while you use other apps. *Low delay* is the old way: less delay, but iPhone stops it when the screen locks. iPhones and iPads start in *Keeps playing when locked*; other phones keep *Low delay*. The phone remembers your choice.
+- **Lock screen and Control Center** show the channel (or talkgroup) and the department and system, with play and stop. They are kept current while the phone is locked.
+- **Delay** is about 2–4 seconds in *Keeps playing when locked*. If the phone falls further behind (after a weak signal, say), it jumps back to live by itself. A dropped connection is retried by itself.
+- **Less data:** about 22 MB an hour (Normal) or 14 MB an hour (Data saver), against 115 and 58 MB in *Low delay*.
+- **PHONE VOL works in both modes.** iPhone doesn't let a web page set its player's volume, so for the MP3 stream the Monitor turns that phone's audio up or down itself (it takes a second or two to be heard).
+- Needs **ffmpeg** on the Monitor's PC (already recommended by the package; the phone page says so if it's missing). The pairing key still never appears in an address: the page gets a stream ticket with its key; NEW KEY cancels the tickets too.
+- Tap LISTEN once each time you open the page: iPhone only lets audio start from a tap.
+
+## v1.2.18: Fixing incidents by hand
+
+- **Merge with a search.** Right-click an incident → **Merge with Other Incidents… (search)** lists every incident of the day, nearest in time first, with a search box: type a ten code (*10-89*), words said, a unit, a street, a talkgroup or a time, and every word must match. Select one or several (Ctrl+click) and press MERGE: incidents hours apart can be merged.
+- **Merge several at once.** Ctrl+click two or more incidents in the list, then right-click → **Merge the N Selected Incidents**, or press **MERGE…**.
+- **New incident from calls.** **NEW INCIDENT FROM CALLS…** lists the day's calls that are in no incident (or all calls), with a search box: tick the ones that belong together and press MAKE INCIDENT. From the reception history too: right-click a call → **Incidents ▸ New Incident from This Call…**.
+- **Add calls to an incident.** **ADD CALLS…** (or right-click an incident → **Add Calls to This Incident…**) adds the calls you tick; a call in another incident moves over. Right-click a reception → **Incidents ▸ Add This Call to an Incident…** does the same from the history.
+- **Split off the calls you pick.** **SPLIT OFF CALLS…** (or right-click) lists the incident's calls: the ones you tick become an incident of their own, the rest stay together. Before, a split could only cut at one call, taking every later call with it.
+- **Move a call.** On the Calls tab, right-click a call → **Move This Call to Another Incident…** (searchable) or **Make This Call an Incident of Its Own**.
+- The buttons for all of these are under the summary line in History → Incidents… (they were only on right-click menus before).
+- The Incidents search now matches every word you type, anywhere (*10-89 medic* finds incidents with both), and also searches the ten codes and their meanings.
+- Your fixes are kept as before, by call, so they stay when incidents are worked out again; **Undo My Changes to This Incident** undoes these too.
+
+## v1.2.17: SDS200 network audio fixes
+
+From the first report with a real SDS200 on a network:
+
+- **Network audio works with the real SDS200.** The scanner rejects ffmpeg's way of asking for the stream (400 Bad Request, over UDP and TCP alike) while VLC plays it: ffmpeg asks for `RTP/AVP/UDP;unicast`, the scanner only knows VLC's plain `RTP/AVP;unicast`. The Monitor now makes the connection itself, the way VLC does (new `rtsp_audio.py` next to the program), and receives the audio over UDP. ffmpeg stays a choice under *Transport* for other RTSP sources, and switches to the built-in client by itself if the scanner rejects it. To try the stream on its own: `python3 /opt/sds100-monitor/rtsp_audio.py -v rtsp://<address>:554/au:scanner.au > /tmp/scanner.raw` (Ctrl+C to stop).
+- **Fixed audio ports.** The audio arrives on UDP ports 50000–50009 (settable as *Audio ports* in Settings → PC audio capture), so a firewall can allow them. The settings page shows the `ufw` command.
+- **Gentler on the scanner.** An interrupted connection can leave the SDS200 refusing every audio connection until it is switched off and on. The Monitor now ends the stream properly instead of killing it, no longer restarts it after 10 s of silence (only after 2 minutes without audio), and retries slowly.
+- **Clearer messages** that name the scanner's address: *refused the audio connection — switch the scanner off and on*, *no audio yet — a firewall may be blocking UDP ports …*, *no stream by that name*.
+- **Phone remote: PHONE VOL.** A listening volume on the phone page that changes only the phone. VOLUME still turns the scanner itself up or down.
+
 ## v1.2.16: Transcription that learns from your corrections
 
 - **Word fixes.** Each transcript you correct (SAVE CORRECTION, a suggested correction you used, or Incidents → Edit Transcript) is compared with what Whisper wrote, and the words you changed are learned (*pleasant berg* → *Pleasantburg*). Once you have made the same fix twice (Settings → Transcription → Learning), it is made by itself on new calls; those words are underlined in green and listed under the transcript. Change one back and save, and that fix stops. Fixes of only common words (*to* → *two*), changes of capitals or punctuation, and transcripts written anew are not learned.

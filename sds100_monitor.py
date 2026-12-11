@@ -40,7 +40,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.2.16"
+VERSION = "1.2.20"
 
 # Qt 6.10's new PipeWire audio backend can crash the program while it lists audio devices at
 # start (segmentation fault inside PipeWire, seen with Qt 6.10.2 / PipeWire 1.6.2; it also prints
@@ -1309,6 +1309,85 @@ SCANNER_UDP_PORT = 50536
 SCANNER_RTSP_PATH = "au:scanner.au"
 CONNECTION_LINKS = (("usb", "USB"), ("lan", "Network (SDS200)"))
 NETWORK_AUDIO_LABEL = "SDS200 network audio (RTSP)"
+# v1.2.17, from the first real SDS200: its RTSP server rejects ffmpeg's requests ("400 Bad
+# Request" over UDP and TCP; it only knows the plain "RTP/AVP;unicast" that VLC sends), and a
+# connection that is broken off instead of ended properly can leave it refusing every
+# connection until the scanner is switched off and on. So the Monitor makes the RTSP
+# connection itself with rtsp_audio.py (next to this file), on a fixed range of UDP ports
+# that a firewall can allow, ends it properly (TEARDOWN) and retries slowly. ffmpeg stays a
+# choice for other RTSP sources.
+RTSP_AUDIO_HELPER = Path(__file__).with_name("rtsp_audio.py")
+STREAM_TRANSPORTS = (("udp", "Built in, UDP (for the SDS200)"),
+                     ("ffmpeg", "ffmpeg, UDP (other RTSP sources)"),
+                     ("tcp", "ffmpeg, TCP (other RTSP sources)"))
+STREAM_PORT_FIRST = 50000      # the PC receives the audio on UDP ports FIRST..FIRST+COUNT-1
+STREAM_PORT_COUNT = 10
+STREAM_FIRST_DATA_SECONDS = 30   # nothing at all since starting: probably a firewall
+STREAM_STALL_SECONDS = 120       # audio came, then stopped for this long: start again
+STREAM_REFUSED_RETRY = 60        # the scanner refuses connections: try once a minute
+STREAM_RETRY_DELAYS = (10, 20, 40, 60)
+
+
+def stream_port_range(first=STREAM_PORT_FIRST):
+    first = int(first)
+    return first, first + STREAM_PORT_COUNT - 1
+
+
+def stream_host(url):
+    """The scanner's address in an rtsp:// URL (for messages)."""
+    match = re.match(r"rtsp://(?:[^@/]*@)?(?:\[([^\]]+)\]|([^/:]+))", str(url or ""), re.I)
+    return (match.group(1) or match.group(2)) if match else "the scanner"
+
+
+def stream_port_of(url):
+    """The port in an rtsp:// URL (554 when none is given)."""
+    match = re.match(r"rtsp://(?:[^@/]*@)?(?:\[[^\]]*\]|[^/:]+):(\d+)", str(url or ""), re.I)
+    return int(match.group(1)) if match else 554
+
+
+def is_full_rtsp_url(text):
+    """v1.2.20: Stream may be a whole address (another RTSP server, such as a MediaMTX relay)."""
+    return str(text or "").strip().lower().startswith("rtsp://")
+
+
+def stream_source_name(host, port=554):
+    return f"The SDS200 at {host}" if int(port or 554) == 554 else f"The RTSP server at {host}:{port}"
+
+
+def stream_firewall_command(host, first=STREAM_PORT_FIRST):
+    low, high = stream_port_range(first)
+    return f"sudo ufw allow from {host} to any port {low}:{high} proto udp"
+
+
+def stream_failure(error, host, transport="udp", port=554):
+    """ffmpeg's last error line → (kind, message for the panel).
+    kind: refused, tcp, bad_request, not_found, other. `port` 554 is the SDS200 itself; any other is a
+    relay or other RTSP server named by a full address in Stream (v1.2.20)."""
+    line = (error or "").strip().splitlines()[-1] if (error or "").strip() else ""
+    low = line.lower()
+    who = stream_source_name(host, port)
+    scanner = int(port or 554) == 554
+    if "connection refused" in low:
+        if scanner:
+            return "refused", (f"{who} refused the audio connection (port 554). "
+                               "Its audio server can stop answering after a broken connection: "
+                               "switch the scanner off and on. Trying again every "
+                               f"{STREAM_REFUSED_RETRY} s…")
+        return "refused", (f"{who} refused the audio connection: is the server running, and is the "
+                           f"address in Settings → PC audio capture → Stream right? Trying again every "
+                           f"{STREAM_REFUSED_RETRY} s…")
+    if "400" in low and transport != "udp" and scanner:
+        return "tcp", (f"{who} rejected ffmpeg's request (400 Bad Request). "
+                       "Switching to the built-in client (Settings → PC audio capture → Transport)…")
+    if "400" in low:
+        return "bad_request", f"{who} rejected the stream request (400 Bad Request)."
+    if "404" in low or "not found" in low:
+        return "not_found", (f"{who} has no stream by that name: check Stream "
+                             f"in Settings → PC audio capture"
+                             + (f" (normally {SCANNER_RTSP_PATH})." if scanner else "."))
+    if "no route to host" in low or "timed out" in low or "network is unreachable" in low:
+        return "other", f"Can't reach the {who[4:]} ({line})."
+    return "other", f"Network audio from {host} stopped ({line or 'the stream ended'})."
 
 
 def parse_lan_address(text, default_port=SCANNER_UDP_PORT):
@@ -1334,7 +1413,13 @@ def parse_lan_address(text, default_port=SCANNER_UDP_PORT):
 
 
 def rtsp_url(host, path=SCANNER_RTSP_PATH):
-    """The SDS200 audio stream for an address typed in the Monitor."""
+    """The SDS200 audio stream for an address typed in the Monitor. A full rtsp:// address in Stream
+    (v1.2.20; any host and port, e.g. rtsp://192.168.0.2:8554/sds200 from MediaMTX) is used as it is."""
+    if is_full_rtsp_url(path):
+        url = str(path).strip()
+        if stream_host(url) == "the scanner":
+            raise ValueError(f"'{url}' has no server address in it.")
+        return url
     host = parse_lan_address(host)[0]
     return f"rtsp://{host}:554/{path.lstrip('/')}"
 
@@ -5529,10 +5614,17 @@ class AudioCapture(QObject):
         # MP3 saving and transcription as a PC sound input.
         self.stream_url = None
         self.stream_delay = 1.0        # extra post-roll: the stream lags the scanner's status
-        self.stream_transport = "auto"  # auto, udp or tcp
+        self.stream_transport = "udp"   # udp (built in), ffmpeg or tcp ("auto" before 1.2.17 → udp)
         self.stream_path = SCANNER_RTSP_PATH
+        self.stream_port = STREAM_PORT_FIRST
         self.stream_restarts = 0
         self.stream_last_data = 0.0
+        self.stream_started = 0.0      # when the current ffmpeg was started
+        self.stream_got_data = False   # the current ffmpeg has delivered audio
+        self.stream_hinted = False     # the firewall hint was shown for this ffmpeg
+        self.stream_retry = QTimer(self)
+        self.stream_retry.setSingleShot(True)
+        self.stream_retry.timeout.connect(self.launch_stream)
         self.stream_stopping = False
         self.stream_carry = b""
         self.stream_timer = QTimer(self)
@@ -5548,14 +5640,43 @@ class AudioCapture(QObject):
         return self.stream_url is not None
 
     @staticmethod
-    def stream_command(url, transport="auto", rate=8000):
-        """ffmpeg arguments that turn the scanner's RTSP audio into raw mono 16-bit PCM."""
+    def stream_command(url, transport="udp", rate=8000, first_port=STREAM_PORT_FIRST):
+        """ffmpeg arguments that turn an RTSP stream into raw mono 16-bit PCM: UDP on a fixed
+        port range (so a firewall can allow it) unless transport is "tcp". A plain file path
+        (tests) gets no RTSP options. The SDS200 itself needs the built-in client instead."""
         # (Not "-fflags nobuffer": with it ffmpeg 6 can deliver no audio at all.)
         cmd = ["-hide_banner", "-loglevel", "error", "-nostdin", "-flags", "low_delay"]
-        if transport in ("udp", "tcp"):
-            cmd += ["-rtsp_transport", transport]
+        if str(url).startswith("rtsp://"):
+            if transport == "tcp":
+                cmd += ["-rtsp_transport", "tcp"]
+            else:
+                low, high = stream_port_range(first_port)
+                cmd += ["-rtsp_transport", "udp", "-min_port", str(low), "-max_port", str(high)]
         cmd += ["-i", url, "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "pipe:1"]
         return cmd
+
+    @classmethod
+    def stream_program(cls, url, transport="udp", first_port=STREAM_PORT_FIRST):
+        """(program, arguments) for a transport: the built-in client for "udp", else ffmpeg.
+        Both write raw s16le mono 8 kHz to stdout and end properly on SIGTERM."""
+        if transport in ("ffmpeg", "tcp"):
+            return "ffmpeg", cls.stream_command(url, transport, first_port=first_port)
+        low, high = stream_port_range(first_port)
+        return sys.executable or "/usr/bin/python3", [str(RTSP_AUDIO_HELPER), url,
+                                                     "--min-port", str(low), "--max-port", str(high)]
+
+    @staticmethod
+    def end_process(process, wait_ms=3000):
+        """End the stream gently (SIGTERM: the client or ffmpeg closes the stream and tells the
+        scanner, RTSP TEARDOWN); kill it only if it doesn't go. The SDS200 can stop accepting
+        connections when one is just cut off."""
+        try:
+            process.terminate()
+            if not process.waitForFinished(wait_ms):
+                process.kill()
+                process.waitForFinished(1000)
+        except RuntimeError:
+            pass                               # already deleted
 
     def start_stream(self, url):
         """Record from the SDS200's network audio stream instead of a sound input."""
@@ -5571,12 +5692,18 @@ class AudioCapture(QObject):
         self.stream_url = url
         self.stream_restarts = 0
         self.stream_stopping = False
+        if self.stream_transport not in ("udp", "ffmpeg", "tcp"):
+            self.stream_transport = "udp"
+        if self.stream_transport == "udp" and not RTSP_AUDIO_HELPER.is_file():
+            self.stream_url = None
+            self.failed.emit(f"{RTSP_AUDIO_HELPER} is missing; reinstall the Monitor.")
+            return False
         self.launch_stream()
         self.stream_timer.start(2000)
         return True
 
     def launch_stream(self):
-        if self.stream_url is None:
+        if self.stream_url is None or self.source is not None:
             return
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
@@ -5584,17 +5711,34 @@ class AudioCapture(QObject):
         process.finished.connect(lambda *_a, p=process: self.stream_ended(p))
         self.source = self.io = process
         self.stream_carry = b""
-        self.stream_last_data = time.monotonic()
-        process.start("ffmpeg", self.stream_command(self.stream_url, self.stream_transport))
+        self.stream_last_data = self.stream_started = time.monotonic()
+        self.stream_got_data = self.stream_hinted = False
+        program, arguments = self.stream_program(self.stream_url, self.stream_transport, self.stream_port)
+        process.start(program, arguments)
 
     def check_stream(self):
-        """Every 2 s: a stream that stops delivering for 10 s is started again."""
+        """Every 2 s. Nothing at all after 30 s: say what can cause it (a firewall),
+        and keep waiting. Audio that stops for 2 minutes: end ffmpeg gently and start again.
+        (Never every few seconds: each new connection is a chance to wedge the SDS200.)"""
         if self.stream_url is None or self.source is None:
             return
-        if time.monotonic() - self.stream_last_data > 10:
-            self.notice.emit("No network audio for 10 s; reconnecting the stream…")
-            self.stream_last_data = time.monotonic()
-            self.source.kill()                 # stream_ended() starts it again
+        now, host = time.monotonic(), stream_host(self.stream_url)
+        if not self.stream_got_data:
+            if (not self.stream_hinted and self.stream_transport != "tcp"
+                    and now - self.stream_started > STREAM_FIRST_DATA_SECONDS):
+                self.stream_hinted = True
+                low, high = stream_port_range(self.stream_port)
+                self.notice.emit(
+                    f"No audio from the SDS200 at {host} yet. It arrives on UDP ports {low}–{high}; "
+                    f"a firewall on this PC may be blocking it: {stream_firewall_command(host, low)}")
+            if now - self.stream_started < STREAM_STALL_SECONDS:
+                return
+        elif now - self.stream_last_data < STREAM_STALL_SECONDS:
+            return
+        self.notice.emit(f"No network audio from {host} for {STREAM_STALL_SECONDS // 60} minutes; "
+                         "reconnecting the stream…")
+        self.stream_last_data = self.stream_started = now
+        self.end_process(self.source)          # stream_ended() starts it again
 
     def stream_ended(self, process):
         if process is not self.source:
@@ -5610,11 +5754,21 @@ class AudioCapture(QObject):
         process.deleteLater()
         if self.stream_stopping or self.stream_url is None:
             return
+        kind, text = stream_failure(error, stream_host(self.stream_url), self.stream_transport,
+                                    stream_port_of(self.stream_url))
+        if kind == "tcp":
+            self.stream_transport = "udp"
+            self.notice.emit(text)
+            self.stream_retry.start(2000)
+            return
+        if kind == "refused":
+            delay = STREAM_REFUSED_RETRY
+        else:
+            delay = STREAM_RETRY_DELAYS[min(self.stream_restarts, len(STREAM_RETRY_DELAYS) - 1)]
+            text += f" Trying again in {delay} s…"
         self.stream_restarts += 1
-        delay = min(30, 5 * self.stream_restarts)
-        detail = error.splitlines()[-1] if error else "the stream ended"
-        self.notice.emit(f"Network audio stopped ({detail}); trying again in {delay} s…")
-        QTimer.singleShot(delay * 1000, self.launch_stream)
+        self.notice.emit(text)
+        self.stream_retry.start(delay * 1000)
 
     def start(self, device):
         self.stop()
@@ -5661,11 +5815,11 @@ class AudioCapture(QObject):
             self.stream_stopping = True
             self.stream_url = None
             self.stream_timer.stop()
+            self.stream_retry.stop()
             if self.source is not None:
                 process = self.source
                 self.source = self.io = None
-                process.kill()
-                process.waitForFinished(1000)
+                self.end_process(process)
                 process.deleteLater()
         if self.source is not None:
             self.source.stop()
@@ -5683,10 +5837,11 @@ class AudioCapture(QObject):
         if not data:
             return
         if self.stream_url is not None:
-            if self.stream_restarts and time.monotonic() - self.stream_last_data > 3:
+            if (self.stream_restarts or self.stream_hinted) and not self.stream_got_data:
                 self.notice.emit("Network audio is back.")
             self.stream_last_data = time.monotonic()
             self.stream_restarts = 0
+            self.stream_got_data = True
             data = self.stream_carry + data    # a pipe read can end mid-sample
             usable = self.align(len(data))
             data, self.stream_carry = data[:usable], data[usable:]
@@ -5923,17 +6078,40 @@ class AudioSettingsDialog(QDialog):
             "The network stream reaches the PC a little after the scanner reports the "
             "reception, so recording carries on this much longer to catch the last words.")
         self.stream_transport = QComboBox()
-        for key, label in (("auto", "Automatic"), ("udp", "UDP"), ("tcp", "TCP")):
+        for key, label in STREAM_TRANSPORTS:
             self.stream_transport.addItem(label, key)
         self.stream_transport.setCurrentIndex(
             max(0, self.stream_transport.findData(capture.stream_transport)))
-        self.stream_transport.setToolTip("How the audio travels (RTSP). Automatic tries UDP, "
-                                         "then TCP; choose TCP if the audio breaks up.")
+        self.stream_transport.setToolTip("How the audio is received. The SDS200 needs the built-in "
+                                         "client: it rejects ffmpeg's requests (400 Bad Request).")
+        self.stream_port = QSpinBox()
+        self.stream_port.setRange(1024, 65535 - STREAM_PORT_COUNT)
+        self.stream_port.setValue(int(getattr(capture, "stream_port", STREAM_PORT_FIRST)))
+        self.stream_port.setToolTip(f"The audio arrives on {STREAM_PORT_COUNT} UDP ports starting "
+                                    "here. Allow them in the PC's firewall.")
+        self.stream_ports_note = make_label("")
+        self.stream_ports_note.setWordWrap(True)
+        self.stream_ports_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_css(self.stream_ports_note, "color:#a5bdd2;")
+        host = stream_host(capture.stream_url) if capture.stream_url else "<the scanner's address>"
+
+        def ports_note(first):
+            low, high = stream_port_range(first)
+            self.stream_ports_note.setText(
+                f"UDP ports {low}–{high}. With a firewall on this PC (ufw), allow them:\n"
+                f"{stream_firewall_command(host, low)}")
+        self.stream_port.valueChanged.connect(ports_note)
+        ports_note(self.stream_port.value())
         self.stream_path = QLineEdit(capture.stream_path)
-        self.stream_path.setToolTip(f"The stream's name on the scanner (normally "
-                                    f"{SCANNER_RTSP_PATH}).")
+        self.stream_path.setToolTip(f"The stream's name on the scanner (normally {SCANNER_RTSP_PATH}), "
+                                    "or a full address for another RTSP server, such as a MediaMTX relay: "
+                                    "rtsp://192.168.0.2:8554/sds200 (with any port). For a relay, choose "
+                                    "Transport → ffmpeg, TCP.")
+        self.stream_path.setPlaceholderText(f"{SCANNER_RTSP_PATH}  or  rtsp://server:port/name")
         form.addRow("Extra delay", self.stream_delay)
         form.addRow("Transport", self.stream_transport)
+        form.addRow("Audio ports", self.stream_port)
+        form.addRow("", self.stream_ports_note)
         form.addRow("Stream", self.stream_path)
         note = make_label(f"Recordings are saved in {AUDIO_DIR}/YYYY-MM-DD/, "
                       "with a recordings_YYYY-MM-DD.csv index for each day.")
@@ -5954,7 +6132,8 @@ class AudioSettingsDialog(QDialog):
         capture.mono = self.mono.isChecked()
         capture.silence_dbfs = float(self.silence.value()) if self.silence_on.isChecked() else None
         capture.stream_delay = self.stream_delay.value()
-        capture.stream_transport = self.stream_transport.currentData() or "auto"
+        capture.stream_transport = self.stream_transport.currentData() or "udp"
+        capture.stream_port = self.stream_port.value()
         capture.stream_path = self.stream_path.text().strip() or SCANNER_RTSP_PATH
 
 
@@ -12674,7 +12853,10 @@ def call_id(r):
 
 
 def empty_incident_edits():
-    return {"removed": [], "joins": [], "splits": [], "hidden": [], "headlines": {}, "types": {}, "notes": {}}
+    # v1.2.18: groups (calls made one incident, taken out of where they were), keeps (calls held together) and
+    # moves ({call: a call of the incident it was moved to}).
+    return {"removed": [], "joins": [], "splits": [], "hidden": [], "headlines": {}, "types": {}, "notes": {},
+            "groups": [], "keeps": [], "moves": {}}
 
 
 def clean_incident_edits(data):
@@ -12692,6 +12874,12 @@ def clean_incident_edits(data):
         e["types"] = {str(k): str(v) for k, v in data["types"].items() if v in INCIDENT_TYPE_LABELS}
     if isinstance(data.get("notes"), dict):
         e["notes"] = {str(k): str(v) for k, v in data["notes"].items() if str(v).strip()}
+    for key in ("groups", "keeps"):                                             # v1.2.18
+        if isinstance(data.get(key), list):
+            e[key] = [[str(c) for c in g if isinstance(c, str)] for g in data[key] if isinstance(g, list)]
+            e[key] = [g for g in e[key] if g]
+    if isinstance(data.get("moves"), dict):
+        e["moves"] = {str(k): str(v) for k, v in data["moves"].items() if isinstance(v, str) and str(k) != v}
     return e
 
 
@@ -12738,7 +12926,122 @@ def forget_incident_edits(edits, inc, gap=600):
     edits["headlines"] = {k: v for k, v in edits["headlines"].items() if k not in ids}
     edits["types"] = {k: v for k, v in edits["types"].items() if k not in ids}
     edits["removed"] = [c for c in edits["removed"] if not inside(c)]
+    edits["groups"] = [g for g in edits.get("groups", []) if not (set(g) & ids)]          # v1.2.18
+    edits["keeps"] = [g for g in edits.get("keeps", []) if not (set(g) & ids)]
+    edits["moves"] = {k: v for k, v in edits.get("moves", {}).items() if k not in ids and v not in ids}
     return edits
+
+
+# ---- Picking calls by hand (v1.2.18) --------------------------------------------------------------
+# A call can be made part of an incident of your choosing: calls taken out of the incidents they're in and
+# made one incident ("groups"), or joined to another incident ("moves"). A call that leaves an incident
+# could be what held it together (the one radio two other calls shared), so the calls left behind are held
+# together ("keeps"), and joins, moves, headlines, types and notes tied to a call that leaves are passed to a
+# call that stays.
+
+def incident_leave(edits, leaving, staying):
+    """`leaving`: call ids leaving the incidents they're in now. `staying`: {call id: [the other call ids
+    of its incident, in order]} for those that were in one. Ties to a leaving call go to the first that
+    stays; the calls that stay are held together."""
+    leaving = set(leaving)
+    to = {c: next(iter(staying.get(c) or []), None) for c in leaving}
+    joins = []
+    for a, b in edits["joins"]:
+        if not (a in leaving and b in leaving):
+            a, b = (to.get(a) if a in leaving else a), (to.get(b) if b in leaving else b)
+        if a and b and a != b and [a, b] not in joins:
+            joins.append([a, b])
+    edits["joins"] = joins
+    moves = {}
+    for k, t in edits["moves"].items():
+        if k in leaving:
+            continue
+        t = to.get(t) if t in leaving else t
+        if t and t != k:
+            moves[k] = t
+    edits["moves"] = moves
+    for key in ("headlines", "types", "notes"):
+        for c in [c for c in edits[key] if c in leaving]:
+            value = edits[key].pop(c)
+            if to.get(c) and to[c] not in edits[key]:
+                edits[key][to[c]] = value
+    edits["hidden"] = list(dict.fromkeys(h for h in ((to.get(c) if c in leaving else c) for c in edits["hidden"])
+                                         if h))
+    edits["groups"] = [g for g in ([c for c in g if c not in leaving] for g in edits["groups"]) if g]
+    edits["keeps"] = [g for g in ([c for c in g if c not in leaving] for g in edits["keeps"]) if len(g) > 1]
+    edits["removed"] = [c for c in edits["removed"] if c not in leaving]
+    edits["splits"] = [c for c in edits["splits"] if c not in leaving]
+    done = set()
+    for c in leaving:
+        rest = tuple(staying.get(c) or ())
+        if len(rest) > 1 and rest not in done:
+            done.add(rest)
+            edits["keeps"].append(list(rest))
+    return edits
+
+
+def incident_make(edits, cids, staying):
+    """The calls `cids` become one incident of their own (v1.2.18)."""
+    cids = sorted(dict.fromkeys(cids))
+    incident_leave(edits, cids, staying)
+    if cids:
+        edits["groups"].append(cids)
+    return edits
+
+
+def incident_move(edits, cids, target, staying):
+    """The calls `cids` join the incident that has the call `target` (v1.2.18)."""
+    cids = [c for c in dict.fromkeys(cids) if c != target]
+    incident_leave(edits, cids, staying)
+    for c in cids:
+        edits["moves"][c] = target
+    return edits
+
+
+def incident_merge(edits, incidents):
+    """Merge several incidents (lists of their call ids) into one (v1.2.18)."""
+    incidents = [ids for ids in incidents if ids]
+    if len(incidents) < 2:
+        return edits
+    every = {c for ids in incidents for c in ids}
+    edits["splits"] = [c for c in edits["splits"] if c not in every]
+    first = incidents[0][0]
+    for ids in incidents[1:]:
+        if [first, ids[0]] not in edits["joins"]:
+            edits["joins"].append([first, ids[0]])
+    return edits
+
+
+def incident_staying(incidents, cids):
+    """{call id: the other call ids of its incident} for the calls in `cids` that are in an incident."""
+    cids = set(cids)
+    out = {}
+    for inc in incidents:
+        rest = [c for c in inc["ids"] if c not in cids]
+        for c in inc["ids"]:
+            if c in cids:
+                out[c] = rest
+    return out
+
+
+def search_words(term):
+    return [w for w in str(term or "").casefold().split() if w]
+
+
+def incident_search_text(inc, unit_title=uid_label):
+    """Everything the Incidents search looks in (v1.2.18: ten codes and their meanings too)."""
+    summary = inc.get("summary") or {}
+    parts = [inc.get("title", ""), summary.get("headline", ""), " ".join(inc.get("talkgroups", [])),
+             inc.get("note", ""), INCIDENT_TYPE_LABELS.get(summary.get("type"), ""),
+             inc["start"].strftime("%H:%M")]
+    parts += [f"{c} {m}" for c, m, *_n in summary.get("codes") or []]
+    parts += [unit_title(u) for u in inc.get("units", [])]
+    parts += [r.get("text") or "" for r in inc.get("members", [])]
+    return " ".join(str(p) for p in parts).casefold()
+
+
+def matches_words(hay, words):
+    return all(w in hay for w in words)
 
 
 # ---- Joining rules added in v1.1.106 ----------------------------------------------------------------
@@ -12808,6 +13111,9 @@ def build_incidents(recs, hubs, gap=600, exchange=30, min_calls=3, edits=None, r
     splits, hidden incidents and headlines. An incident you changed is kept even below `min_calls`."""
     edits = clean_incident_edits(edits)
     removed = set(edits["removed"])
+    # v1.2.18: calls you put in an incident yourself leave the automatic joining
+    detached = {c for g in edits["groups"] for c in g} | set(edits["moves"])
+    skip = removed | detached
     ids = [call_id(r) for r in recs]
     index = {cid: i for i, cid in enumerate(ids)}
     n = len(recs)
@@ -12828,7 +13134,7 @@ def build_incidents(recs, hubs, gap=600, exchange=30, min_calls=3, edits=None, r
     by_unit = defaultdict(list)
     by_key = defaultdict(list)
     for i, r in enumerate(recs):
-        if ids[i] in removed:
+        if ids[i] in skip:
             continue
         by_key[r["key"]].append(i)
         for u in r["units"]:
@@ -12836,7 +13142,7 @@ def build_incidents(recs, hubs, gap=600, exchange=30, min_calls=3, edits=None, r
                 by_unit[u].append(i)
     cleared = {}
     if rules.get("clear"):
-        cleared = {i: c for i, r in enumerate(recs) if ids[i] not in removed
+        cleared = {i: c for i, r in enumerate(recs) if ids[i] not in skip
                    for c in [call_cleared(r, hubs, rules.get("decode"))] if c}
     for u, idx in by_unit.items():
         for a, b in zip(idx, idx[1:]):
@@ -12848,7 +13154,7 @@ def build_incidents(recs, hubs, gap=600, exchange=30, min_calls=3, edits=None, r
         last_at = {}
         place_gap = float(rules.get("place_gap") or 1800)
         for i, r in enumerate(recs):
-            if ids[i] in removed or not r.get("text"):
+            if ids[i] in skip or not r.get("text"):
                 continue
             for key in call_place_keys(r, rules.get("landmarks")):
                 j = last_at.get(key)
@@ -12865,6 +13171,17 @@ def build_incidents(recs, hubs, gap=600, exchange=30, min_calls=3, edits=None, r
         if a in index and b in index and a not in removed and b not in removed:
             union(index[a], index[b])
             touched.add(a)
+    for g in edits["groups"] + edits["keeps"]:                                 # v1.2.18
+        present = [index[c] for c in g if c in index and c not in removed]
+        for j in present[1:]:
+            union(present[0], j)
+        touched.update(ids[j] for j in present)
+    for k, t in edits["moves"].items():
+        if k in index and t in index and k not in removed and t not in removed:
+            union(index[k], index[t])
+            touched.update((k, t))
+        elif k in index:
+            touched.add(k)
     groups = defaultdict(list)
     for i in range(n):
         if ids[i] not in removed:
@@ -12950,7 +13267,7 @@ ACCURACY_RULE_SETS = (   # name, rules: compared on your fixes in the accuracy r
 def incident_accuracy_day(day, gap=600, min_calls=3, unit_names=None, decode=None, edits=None, rules=None):
     """How your fixes changed one day's incidents, or None when there's nothing to compare."""
     edits = clean_incident_edits(edits) if edits is not None else load_incident_edits(day)
-    if not any(edits[k] for k in ("removed", "joins", "splits", "hidden", "types", "headlines")):
+    if not any(edits[k] for k in ("removed", "joins", "splits", "hidden", "types", "headlines", "groups", "moves")):
         return None
     recs = receptions_with_units(day)
     if not recs:
@@ -14236,6 +14553,230 @@ def short_list(names, shown):
     return ", ".join(names[:shown]) + f" +{len(names) - shown} more"
 
 
+class IncidentPickDialog(QDialog):
+    """Choose incidents from a searchable list (v1.2.18): to merge with, or to move calls to."""
+
+    def __init__(self, parent, incidents, title, prompt, ok_text, unit_title, several=False, near=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(1050, 560)
+        self.setMinimumSize(760, 420)
+        self.unit_title = unit_title
+        self.incidents = list(incidents)
+        if near is not None:            # nearest in time first, as before, until you search
+            self.incidents.sort(key=lambda o: abs((o["start"] - near).total_seconds()))
+        self.chosen = []
+        layout = QVBoxLayout(self)
+        label = make_label(prompt)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        row = QHBoxLayout()
+        row.addWidget(make_label("Search"))
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("Ten code (10-89), words said, unit, talkgroup, time (14:05)… every word must match")
+        self.search.textChanged.connect(self.fill)
+        row.addWidget(self.search, 1)
+        layout.addLayout(row)
+        self.table = unit_table(["Start", "Length", "Type", "Calls", "Headline", "Units", "Talkgroups",
+                                 "What was said"])
+        stretch_last(self.table)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection if several
+                                    else QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.cellDoubleClicked.connect(lambda *_: self.accept_choice())
+        self.table.setMinimumHeight(220)
+        layout.addWidget(self.table, 1)
+        self.count = make_label("")
+        set_css(self.count, "color:#a5bdd2;")
+        layout.addWidget(self.count)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.ok = QPushButton(ok_text)
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self.accept_choice)
+        cancel = QPushButton("CANCEL")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(self.ok)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        self.texts = [incident_search_text(i, unit_title) for i in self.incidents]
+        self.fill()
+        self.search.setFocus()
+
+    def fill(self, *_):
+        words = search_words(self.search.text())
+        self.visible = [inc for inc, hay in zip(self.incidents, self.texts) if matches_words(hay, words)]
+        rows = []
+        for inc in self.visible:
+            units = ", ".join(self.unit_title(u) for u in inc["units"][:4]) + (
+                f" +{len(inc['units']) - 4}" if len(inc["units"]) > 4 else "")
+            rows.append([inc["start"].strftime("%H:%M:%S"),
+                         f"{(inc['end'] - inc['start']).total_seconds() / 60:.0f} min",
+                         INCIDENT_TYPE_LABELS.get(inc["summary"]["type"], ""), len(inc["members"]),
+                         inc["summary"]["headline"], units, " → ".join(inc["talkgroups"][:4]),
+                         inc["title"] if inc.get("transcribed") else ""])
+        fill_table(self.table, rows, numeric=(3,))
+        set_text(self.count, f"{len(self.visible)} of {len(self.incidents)} incidents"
+                 + (" match" if words else "") + ". Double-click one to choose it.")
+        if len(self.visible) == 1:
+            self.table.selectRow(0)
+
+    def accept_choice(self):
+        chosen = []
+        for index in sorted({table_row_index(self.table, i.row()) for i in self.table.selectedItems()}
+                            - {None}):
+            if index < len(self.visible):
+                chosen.append(self.visible[index])
+        if not chosen:
+            QMessageBox.information(self, self.windowTitle(), "Select an incident first.")
+            return
+        self.chosen = chosen
+        self.accept()
+
+
+class CallPickDialog(QDialog):
+    """Tick calls of the day (v1.2.18): for a new incident, to add to one, or to split off."""
+
+    def __init__(self, parent, recs, incidents, title, prompt, ok_text, unit_title, checked=(), only=None,
+                 loose=True, minimum=1):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(1100, 640)
+        self.setMinimumSize(780, 460)
+        self.unit_title = unit_title
+        self.minimum = minimum
+        self.where = {}
+        for inc in incidents:
+            for c in inc["ids"]:
+                self.where[c] = inc
+        self.recs = [r for r in recs if only is None or call_id(r) in set(only)]
+        self.checked = set(checked)
+        layout = QVBoxLayout(self)
+        label = make_label(prompt)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        row = QHBoxLayout()
+        row.addWidget(make_label("Search"))
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("Words said, talkgroup, unit, ten code, time (14:05)… every word must match")
+        self.search.textChanged.connect(self.fill)
+        row.addWidget(self.search, 1)
+        self.show_kind = QComboBox()
+        self.show_kind.addItem("Calls not in an incident", "loose")
+        self.show_kind.addItem("All calls", "all")
+        self.show_kind.addItem("Ticked calls", "ticked")
+        self.show_kind.setCurrentIndex(0 if loose and only is None else 1)
+        self.show_kind.currentIndexChanged.connect(self.fill)
+        row.addWidget(self.show_kind)
+        layout.addLayout(row)
+        self.table = unit_table(["✓", "Time", "Length", "Talkgroup / channel", "Units", "In incident now",
+                                 "What was said"])
+        stretch_last(self.table)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.table.itemChanged.connect(self.ticked)
+        self.table.cellDoubleClicked.connect(self.toggle_row)
+        self.table.setMinimumHeight(260)
+        layout.addWidget(self.table, 1)
+        self.count = make_label("")
+        set_css(self.count, "color:#a5bdd2;")
+        layout.addWidget(self.count)
+        buttons = QHBoxLayout()
+        for name, how in (("TICK ALL SHOWN", True), ("UNTICK ALL SHOWN", False)):
+            b = QPushButton(name)
+            b.clicked.connect(lambda _=False, h=how: self.tick_shown(h))
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+        self.ok = QPushButton(ok_text)
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self.accept_choice)
+        cancel = QPushButton("CANCEL")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(self.ok)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        self.texts = {}
+        for r in self.recs:
+            inc = self.where.get(call_id(r))
+            self.texts[call_id(r)] = " ".join([r["start"].strftime("%H:%M:%S"), r["label"], r.get("text") or "",
+                                              " ".join(unit_title(u) for u in r["units"]),
+                                              inc["summary"]["headline"] if inc else ""]).casefold()
+        self.fill()
+        self.search.setFocus()
+
+    def fill(self, *_):
+        words = search_words(self.search.text())
+        kind = self.show_kind.currentData()
+        self.visible = []
+        for r in self.recs:
+            cid = call_id(r)
+            if kind == "loose" and cid in self.where and cid not in self.checked:
+                continue
+            if kind == "ticked" and cid not in self.checked:
+                continue
+            if words and not matches_words(self.texts[cid], words):
+                continue
+            self.visible.append(r)
+        self.table.blockSignals(True)
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(self.visible))
+        for i, r in enumerate(self.visible):
+            cid = call_id(r)
+            box = QTableWidgetItem()
+            box.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            box.setCheckState(Qt.CheckState.Checked if cid in self.checked else Qt.CheckState.Unchecked)
+            box.setData(Qt.ItemDataRole.UserRole, i)
+            self.table.setItem(i, 0, box)
+            inc = self.where.get(cid)
+            values = [r["start"].strftime("%H:%M:%S"), f"{r['duration']:.0f} s", r["label"],
+                      ", ".join(self.unit_title(u) for u in r["units"]),
+                      f"{inc['start']:%H:%M} {inc['summary']['headline']}" if inc else "—", r.get("text") or ""]
+            for c, value in enumerate(values, 1):
+                self.table.setItem(i, c, QTableWidgetItem(str(value)))
+        self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+        self.show_count()
+
+    def show_count(self):
+        set_text(self.count, f"{len(self.checked)} call(s) ticked; {len(self.visible)} shown of {len(self.recs)}. "
+                 "Tick a call's box, or double-click it.")
+
+    def ticked(self, item):
+        if item.column() != 0:
+            return
+        index = item.data(Qt.ItemDataRole.UserRole)
+        if index is None or index >= len(self.visible):
+            return
+        cid = call_id(self.visible[index])
+        if item.checkState() == Qt.CheckState.Checked:
+            self.checked.add(cid)
+        else:
+            self.checked.discard(cid)
+        self.show_count()
+
+    def toggle_row(self, row, _column=0):
+        item = self.table.item(row, 0)
+        if item is not None:
+            item.setCheckState(Qt.CheckState.Unchecked if item.checkState() == Qt.CheckState.Checked
+                               else Qt.CheckState.Checked)
+
+    def tick_shown(self, on):
+        for r in self.visible:
+            (self.checked.add if on else self.checked.discard)(call_id(r))
+        self.fill()
+
+    def chosen(self):
+        order = {call_id(r): r["start"] for r in self.recs}
+        return sorted((c for c in self.checked if c in order), key=lambda c: order[c])
+
+    def accept_choice(self):
+        if len(self.chosen()) < self.minimum:
+            QMessageBox.information(self, self.windowTitle(), f"Tick at least {self.minimum} call(s) first.")
+            return
+        self.accept()
+
+
 class IncidentsWindow(QWidget):
     """History → Incidents…: calls joined into incidents, as a timeline."""
 
@@ -14330,6 +14871,22 @@ class IncidentsWindow(QWidget):
         self.summary.setWordWrap(True)
         set_css(self.summary, "color:#a5bdd2;")
         layout.addWidget(self.summary)
+        fix = QHBoxLayout()                        # v1.2.18: fixing incidents by hand, as buttons
+        fix.addWidget(make_label("Fix incidents:"))
+        for name, tip, slot in (
+                ("NEW INCIDENT FROM CALLS…", "Tick calls of this day (also ones in no incident) and make them one "
+                 "incident", lambda: self.new_incident_from_calls()),
+                ("ADD CALLS…", "Tick calls of this day to add to the incident selected", lambda: self.add_calls()),
+                ("SPLIT OFF CALLS…", "Tick calls of the incident selected to make them an incident of their own",
+                 lambda: self.split_off()),
+                ("MERGE…", "Merge the incidents selected (Ctrl+click to select several), or search for the ones "
+                 "to merge with the incident selected", lambda: self.merge())):
+            b = QPushButton(name)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            fix.addWidget(b)
+        fix.addStretch(1)
+        layout.addLayout(fix)
         # v1.1.103: the incident list and the selected incident share the window through a splitter that can't
         # squeeze either away; the step-by-step summary, the unit bars and the calls are tabs, so a big
         # incident no longer pushes the list down to one row.
@@ -14339,7 +14896,7 @@ class IncidentsWindow(QWidget):
         self.table = unit_table(["Start", "Length", "On scene", "Type", "Calls", "Headline", "Units", "Talkgroups",
                                  "Notes", "What was said"])
         stretch_last(self.table)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)     # v1.2.18: merge several
         self.table.itemSelectionChanged.connect(self.show_incident)
         self.table.customContextMenuRequested.connect(self.incident_menu)
         self.table.setMinimumHeight(INCIDENT_LIST_MIN_HEIGHT)
@@ -14415,8 +14972,9 @@ class IncidentsWindow(QWidget):
         self.ai_btn.clicked.connect(self.ai_summary)
         self.ai_btn.setEnabled(False)
         row.addWidget(self.ai_btn)
-        hint = make_label("Double-click a call to play it. Right-click an incident or a call to fix how calls "
-                          "were joined. Drag the bar above to give the list more room.")
+        hint = make_label("Double-click a call to play it. Right-click an incident or a call, or use the Fix "
+                          "incidents buttons, to fix how calls were joined. Drag the bar above to give the list "
+                          "more room.")
         hint.setWordWrap(True)
         row.addWidget(hint, 1)
         ll.addLayout(row)
@@ -14505,6 +15063,7 @@ class IncidentsWindow(QWidget):
         if apply_rules is not None:
             apply_rules()
         self.edits = load_incident_edits(day) if day else empty_incident_edits()
+        self.recs = recs                           # v1.2.18: for picking calls
         self.incidents = build_incidents(recs, hubs, gap=self.gap.value() * 60,
                                          min_calls=self.min_calls.value(), edits=self.edits)
         places = read_places(day) if day else []
@@ -14536,13 +15095,9 @@ class IncidentsWindow(QWidget):
             wanted = self.type_filter.currentData()
             if wanted and inc["summary"]["type"] != wanted:
                 continue
-            if term:
-                hay = " ".join([inc["title"], inc["summary"]["headline"], " ".join(inc["talkgroups"]),
-                                inc.get("note", ""), INCIDENT_TYPE_LABELS[inc["summary"]["type"]]]
-                               + [self.monitor.unit_title(u) for u in inc["units"]]
-                               + [r["text"] or "" for r in inc["members"]]).casefold()
-                if term not in hay:
-                    continue
+            if term and not matches_words(incident_search_text(inc, self.monitor.unit_title),
+                                          search_words(term)):           # v1.2.18: every word, anywhere
+                continue
             self.visible.append(inc)
         rows = []
         for inc in self.visible:
@@ -14712,6 +15267,11 @@ class IncidentsWindow(QWidget):
             menu.addAction("Take This Call Out of the Incident", lambda: self.remove_call(r))
             split = menu.addAction("Start a New Incident from This Call", lambda: self.split_at(r))
             split.setEnabled(call_id(r) != inc["ids"][0])
+            menu.addAction("Move This Call to Another Incident…", lambda: self.move_calls([call_id(r)]))  # v1.2.18
+            alone = menu.addAction("Make This Call an Incident of Its Own",
+                                   lambda: self.make_incident([call_id(r)]))
+            alone.setEnabled(len(inc["ids"]) > 1)
+            menu.addAction("Split Off Calls…", lambda: self.split_off(inc, [call_id(r)]))
         menu.exec(self.timeline.viewport().mapToGlobal(point))
 
     def edit_selected_transcript(self):
@@ -14798,8 +15358,14 @@ class IncidentsWindow(QWidget):
             a = types.addAction(label, lambda k=key: self.set_type(inc, k))
             a.setCheckable(True)
             a.setChecked(inc.get("type_override") == key)
-        merge = menu.addAction("Merge with Another Incident…", lambda: self.merge_with(inc))
+        chosen = self.selected_incidents()                                       # v1.2.18
+        if len(chosen) > 1:
+            menu.addAction(f"Merge the {len(chosen)} Selected Incidents", lambda: self.merge(chosen))
+        merge = menu.addAction("Merge with Other Incidents… (search)", lambda: self.merge_with(inc))
         merge.setEnabled(len(self.incidents) > 1)
+        menu.addAction("Add Calls to This Incident…", lambda: self.add_calls(inc))
+        split_off = menu.addAction("Split Off Calls…", lambda: self.split_off(inc))
+        split_off.setEnabled(len(inc["ids"]) > 1)
         if inc["hidden"]:
             menu.addAction("Show Again", lambda: self.set_hidden(inc, False))
         else:
@@ -14847,19 +15413,144 @@ class IncidentsWindow(QWidget):
         self.change_edits(change, inc["ids"][0])
 
     def merge_with(self, inc):
+        """v1.2.18: choose the incidents to merge with from a list you can search, several at once."""
         others = [o for o in self.incidents if o is not inc]
-        others.sort(key=lambda o: abs((o["start"] - inc["start"]).total_seconds()))
-        names = [f"{o['start']:%H:%M:%S} — {o['summary']['headline']}" for o in others]
-        name, ok = QInputDialog.getItem(self, "Merge incidents", "Merge with (nearest first):", names, 0, False)
-        if not ok or name not in names:
+        if not others:
+            QMessageBox.information(self, "Merge incidents", "There is no other incident on this day to merge with.")
             return
-        other = others[names.index(name)]
+        dialog = IncidentPickDialog(
+            self, others, "Merge incidents",
+            f"Merge with {inc['start']:%H:%M} {inc['summary']['headline']}.\nSearch for the other incidents (for "
+            "example 10-89, a unit or a street), select one or more (Ctrl+click), and press MERGE. Nearest in "
+            "time first.", "MERGE", self.monitor.unit_title, several=True, near=inc["start"])
+        if dialog.exec() and dialog.chosen:
+            self.merge([inc] + dialog.chosen, ask=False)
 
-        def change(edits):
-            both = set(inc["ids"]) | set(other["ids"])
-            edits["splits"] = [c for c in edits["splits"] if c not in both]
-            edits["joins"].append([inc["ids"][0], other["ids"][0]])
-        self.change_edits(change, inc["ids"][0])
+    def selected_incidents(self):
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        visible = getattr(self, "visible", [])
+        out = []
+        for row in rows:
+            index = table_row_index(self.table, row.row())
+            if index is not None and index < len(visible) and visible[index] not in out:
+                out.append(visible[index])
+        return sorted(out, key=lambda i: i["start"])
+
+    def merge(self, incidents=None, ask=True):
+        """Merge several incidents into one (v1.2.18). With one selected, search for the others."""
+        incidents = incidents if incidents is not None else self.selected_incidents()
+        if len(incidents) < 2:
+            inc = incidents[0] if incidents else self.current()
+            if inc is None:
+                QMessageBox.information(self, "Merge incidents", "Select an incident first (Ctrl+click to select "
+                                        "several to merge).")
+                return
+            self.merge_with(inc)
+            return
+        incidents = sorted(incidents, key=lambda i: i["start"])
+        if ask:
+            names = "\n".join(f"  {i['start']:%H:%M} {i['summary']['headline']}" for i in incidents)
+            if QMessageBox.question(self, "Merge incidents", f"Merge these {len(incidents)} incidents into one?"
+                                    f"\n\n{names}") != QMessageBox.StandardButton.Yes:
+                return
+        self.change_edits(lambda edits: incident_merge(edits, [i["ids"] for i in incidents]), incidents[0]["ids"][0])
+
+    def pick_calls(self, title, prompt, ok_text, **kw):
+        dialog = CallPickDialog(self, getattr(self, "recs", []), self.incidents, title, prompt, ok_text,
+                                self.monitor.unit_title, **kw)
+        return dialog.chosen() if dialog.exec() else None
+
+    def make_incident(self, cids):
+        """The calls `cids` become an incident of their own (v1.2.18)."""
+        if not cids:
+            return
+        self.change_edits(lambda edits: incident_make(edits, cids, incident_staying(self.incidents, cids)), cids[0])
+
+    def move_calls(self, cids, target=None):
+        """Move calls to another incident, chosen from a list you can search (v1.2.18)."""
+        if not cids:
+            return
+        if target is None:
+            others = [o for o in self.incidents if not set(cids) <= set(o["ids"])]
+            if not others:
+                QMessageBox.information(self, "Move calls", "There is no other incident on this day.")
+                return
+            first = next((r["start"] for r in getattr(self, "recs", []) if call_id(r) == cids[0]), None)
+            dialog = IncidentPickDialog(self, others, "Move calls to an incident",
+                                        f"Move {len(cids)} call(s) to which incident? Search, then select one.",
+                                        "MOVE HERE", self.monitor.unit_title, near=first)
+            if not dialog.exec() or not dialog.chosen:
+                return
+            target = dialog.chosen[0]
+        self.change_edits(lambda edits: incident_move(edits, cids, target["ids"][0],
+                                                      incident_staying(self.incidents, cids)), target["ids"][0])
+
+    def new_incident_from_calls(self, checked=()):
+        if not getattr(self, "recs", None):
+            QMessageBox.information(self, "New incident", "There are no calls on this day.")
+            return
+        cids = self.pick_calls("New incident from calls",
+                               "Tick the calls that make one incident. Calls in no incident are shown first; "
+                               "choose All calls to take calls out of other incidents too.",
+                               "MAKE INCIDENT", checked=checked)
+        if cids:
+            self.make_incident(cids)
+
+    def add_calls(self, inc=None, checked=()):
+        inc = inc or self.current()
+        if inc is None:
+            QMessageBox.information(self, "Add calls", "Select the incident to add calls to first.")
+            return
+        cids = self.pick_calls("Add calls to an incident",
+                               f"Tick the calls to add to {inc['start']:%H:%M} {inc['summary']['headline']}. "
+                               "Calls in no incident are shown first; a call in another incident moves here.",
+                               "ADD TO INCIDENT", checked=checked)
+        cids = [c for c in (cids or []) if c not in inc["ids"]]
+        if cids:
+            self.move_calls(cids, inc)
+
+    def split_off(self, inc=None, checked=()):
+        inc = inc or self.current()
+        if inc is None:
+            QMessageBox.information(self, "Split off calls", "Select the incident to split first.")
+            return
+        if len(inc["ids"]) < 2:
+            QMessageBox.information(self, "Split off calls", "This incident has only one call.")
+            return
+        cids = self.pick_calls("Split off calls",
+                               f"Tick the calls of {inc['start']:%H:%M} {inc['summary']['headline']} that make an "
+                               "incident of their own. The calls not ticked stay together.",
+                               "SPLIT OFF", checked=checked, only=inc["ids"], loose=False)
+        if not cids:
+            return
+        if set(cids) >= set(inc["ids"]):
+            QMessageBox.information(self, "Split off calls", "Leave at least one call in the incident.")
+            return
+        self.make_incident(cids)
+
+    def show_day(self, day):
+        """Show `day` (v1.2.18, from the reception history); False if there is no history for it."""
+        if self.days.findText(day) < 0:
+            self.reload()
+        if self.days.findText(day) < 0:
+            return False
+        if self.days.currentText() != day:
+            self.days.setCurrentText(day)
+        if getattr(self, "recs", None) is None or self.days.currentText() != day:
+            self.recompute()
+        return True
+
+    def from_history(self, cid, how):
+        """Reception history → Incidents ▸ … (v1.2.18): a new incident, or add the call to one."""
+        if how == "new":
+            self.new_incident_from_calls(checked=[cid])
+            return
+        inc = next((i for i in self.incidents if cid in i["ids"]), None)
+        if inc is not None:
+            for i, other in enumerate(getattr(self, "visible", [])):
+                if other is inc:
+                    select_index(self.table, i)
+        self.move_calls([cid])
 
     def set_hidden(self, inc, hide):
         def change(edits):
@@ -18441,6 +19132,16 @@ REMOTE_PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
     "::1/128", "fc00::/7", "fe80::/10")]               # (fd7a:115c:a1e0::/48, Tailscale's IPv6, is in fc00::/7)
 REMOTE_CONTROLS = ("scan", "channel_hold", "system_hold", "dept_hold", "previous", "next", "avoid", "unavoid")
 REMOTE_KEYS = set("ABCMFL<^>0123456789.EYVR")       # the Monitor's own keypad (build_keypad)
+# v1.2.19: listening with the phone locked. iPhone (Safari) stops Web Audio when the screen locks, but keeps an
+# ordinary audio stream playing, the way ProScan's is. So the phone can also play a plain MP3 stream, made by
+# ffmpeg from the same capture, in an <audio> player: it keeps going locked and shows on the lock screen.
+REMOTE_STREAM_BITRATES = {16000: "48k", 8000: "32k"}     # Normal, Data saver (about 22 and 14 MB an hour)
+REMOTE_STREAM_MP3_RATE = 32000      # MPEG-1 Layer III: plays everywhere
+REMOTE_STREAM_TICK = 0.05           # the encoder is fed every 50 ms, in real time
+REMOTE_STREAM_LEAD = 0.25           # held back after a gap, to ride over uneven delivery
+REMOTE_STREAM_BACKLOG = 0.75        # more than this waiting → the oldest is dropped, so the delay can't grow
+REMOTE_TICKET_SECONDS = 12 * 3600   # a stream address stays good this long (the phone may reconnect with it)
+REMOTE_TICKET_MAX = 32
 
 
 def remote_client_allowed(address, any_address=False):
@@ -18802,6 +19503,114 @@ class RemoteListener:
             self.dropped += 1
 
 
+class LinearResampler:
+    """s16 mono from one rate to another by straight-line interpolation, carrying over between pieces."""
+
+    def __init__(self, src_rate, dst_rate):
+        self.step = float(src_rate) / float(dst_rate)
+        self.same = abs(self.step - 1.0) < 1e-9
+        self.pos = 0.0
+        self.tail = array("h")
+
+    def convert(self, mono):
+        if self.same:
+            return array("h", mono)
+        s = self.tail + mono
+        out = array("h")
+        n, pos, step = len(s), self.pos, self.step
+        while pos + 1 < n:
+            i = int(pos)
+            a = s[i]
+            out.append(int(a + (s[i + 1] - a) * (pos - i)))
+            pos += step
+        if n:
+            self.pos = pos - (n - 1)
+            self.tail = s[-1:]
+        return out
+
+
+class RemoteStreamListener(RemoteListener):
+    """A phone playing the MP3 stream (v1.2.19): the capture at exactly `wanted` samples a second, mono s16."""
+
+    def __init__(self, wanted, sid="", gain=1.0):
+        super().__init__(wanted)
+        self.sid = sid
+        self.gain = gain
+        self.resampler = None
+
+    def feed(self, sample_format, rate, channels, data):
+        if not rate:
+            return
+        if self.source != (sample_format, rate, channels):
+            self.source = (sample_format, rate, channels)
+            self.converter = RemoteAudioConverter(rate, self.wanted)       # box-average: a simple low-pass
+            self.resampler = LinearResampler(self.converter.rate, self.wanted)
+        raw = self.converter.convert(pcm_to_s16_mono(data, sample_format, channels))
+        mono = array("h")
+        mono.frombytes(raw)
+        if sys.byteorder == "big":
+            mono.byteswap()
+        out = self.resampler.convert(mono)
+        if out:
+            self.put(("pcm", out))
+
+
+def remote_mp3_command(rate, bitrate, ffmpeg="ffmpeg"):
+    """ffmpeg: raw s16le mono at `rate` on stdin → an endless MP3 stream on stdout, flushed as it is made."""
+    return [ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", str(int(rate)), "-ac", "1", "-i", "pipe:0",
+            "-c:a", "libmp3lame", "-b:a", bitrate, "-ar", str(REMOTE_STREAM_MP3_RATE), "-ac", "1",
+            "-write_xing", "0", "-id3v2_version", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1"]
+
+
+def remote_apply_gain(samples, gain):
+    if abs(gain - 1.0) < 0.005:
+        return samples
+    return array("h", (max(-32768, min(32767, int(v * gain))) for v in samples))
+
+
+def remote_pace(listener, write, rate, stop, clock=time.monotonic, sleep=time.sleep):
+    """Feeds the encoder exactly `rate` samples a second of wall-clock time: silence while nothing arrives
+    (the scanner is quiet, or the capture is off), so the phone's player never runs dry and the delay stays
+    put. After a gap, a quarter second is gathered before playing; a backlog is cut back to the newest audio."""
+    buf = array("h")
+    lead, backlog = int(rate * REMOTE_STREAM_LEAD), int(rate * REMOTE_STREAM_BACKLOG)
+    primed = False
+    write(bytes(2 * lead))                          # something for the player at once
+    start, sent = clock(), 0
+    while not stop.is_set():
+        while True:
+            try:
+                item = listener.chunks.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                stop.set()
+                return
+            if item[0] == "pcm":
+                buf.extend(item[1])
+        due = int((clock() - start) * rate) - sent
+        if due > 0:
+            if not primed and len(buf) >= lead:
+                primed = True
+            if len(buf) > due + backlog:            # fell behind: keep only the newest
+                del buf[:len(buf) - due - lead]
+            if primed:
+                take = buf[:due]
+                del buf[:due]
+                if len(take) < due:                 # ran dry: fill with silence and gather again
+                    take.extend(array("h", bytes(2 * (due - len(take)))))
+                    primed = False
+                take = remote_apply_gain(take, listener.gain)
+            else:
+                take = array("h", bytes(2 * due))
+            if sys.byteorder == "big":
+                take.byteswap()
+            write(take.tobytes())
+            sent += due
+        sleep(REMOTE_STREAM_TICK)
+
+
 def remote_audio_max(model):
     """(volume, squelch) highest settings: SDS200 0–29 / 0–19, SDS100 and SDS150 0–15."""
     return (29, 19) if str(model or "").upper().startswith("SDS200") else (15, 15)
@@ -18858,6 +19667,7 @@ def remote_state(monitor, server):
         "tags": server.tag_choices,
         "message": server.message,
         "audio": {"allowed": server.audio_allowed, "capture": capture_on,
+                  "lock_stream": bool(getattr(server, "ffmpeg", None)),
                   "streaming": bool(audio is not None and audio.streaming),
                   "listeners": len(server.listeners)},
     }
@@ -18881,6 +19691,9 @@ class RemoteServer(QObject):
         self.clients = {}                        # address → last time
         self.listeners = []
         self.listen_lock = threading.Lock()
+        self.tickets = {}                        # v1.2.19: stream address ticket → (expires, key it was made for)
+        self.ticket_lock = threading.Lock()
+        self.ffmpeg = None
         self.bad = {}                            # address → [times of wrong keys]
         self.message = ""
         self.tag_choices = []
@@ -18921,7 +19734,40 @@ class RemoteServer(QObject):
         key = os.urandom(16).hex()
         self.monitor.settings.setValue("remote/key", key)
         self.monitor.settings.sync()
+        lock = getattr(self, "ticket_lock", None)
+        if lock is not None:
+            with lock:
+                self.tickets.clear()             # their stream addresses stop working too
         return key
+
+    # ---- stream tickets (v1.2.19) ------------------------------------------------------------------------
+    # An <audio> player can't send the X-Key header, so the paired page asks for a ticket (with its key) and
+    # puts that in the stream's address instead; the pairing key itself never appears in a request line.
+    def issue_ticket(self):
+        now = time.monotonic()
+        ticket = os.urandom(16).hex()
+        with self.ticket_lock:
+            self.tickets = {t: v for t, v in self.tickets.items() if v[0] > now}
+            while len(self.tickets) >= REMOTE_TICKET_MAX:
+                self.tickets.pop(min(self.tickets, key=lambda t: self.tickets[t][0]))
+            self.tickets[ticket] = (now + REMOTE_TICKET_SECONDS, self.key)
+        return ticket
+
+    def ticket_ok(self, ticket):
+        if not isinstance(ticket, str) or len(ticket) != 32:
+            return False
+        with self.ticket_lock:
+            found = next((v for t, v in self.tickets.items() if hmac.compare_digest(t, ticket)), None)
+        return bool(found and found[0] > time.monotonic() and hmac.compare_digest(found[1], self.key))
+
+    def stream_gain(self, sid, percent):
+        """PHONE VOL for a phone on the MP3 stream: iPhone won't let a page set an audio player's volume,
+        so the Monitor turns that phone's stream up or down itself."""
+        with self.listen_lock:
+            hits = [li for li in self.listeners if isinstance(li, RemoteStreamListener) and li.sid == sid]
+            for li in hits:
+                li.gain = percent / 100.0
+        return bool(hits)
 
     # ---- start / stop ------------------------------------------------------------------------------------
     def restart(self):
@@ -18932,6 +19778,7 @@ class RemoteServer(QObject):
         if self.httpd is not None or not self.enabled:
             return
         self.error = ""
+        self.ffmpeg = shutil.which("ffmpeg")    # v1.2.19: needed for the lock-screen stream
         key = self.key
         srv = self
         try:
@@ -19116,11 +19963,11 @@ class RemoteServer(QObject):
             for listener in self.listeners:
                 listener.feed(capture.fmt_name, capture.rate, capture.channels, data)
 
-    def add_listener(self, wanted):
+    def add_listener(self, wanted, stream=False, sid="", gain=1.0):
         with self.listen_lock:
             if len(self.listeners) >= REMOTE_MAX_LISTENERS:
                 return None
-            listener = RemoteListener(wanted)
+            listener = RemoteStreamListener(wanted, sid, gain) if stream else RemoteListener(wanted)
             self.listeners.append(listener)
             return listener
 
@@ -19255,16 +20102,63 @@ def _remote_handler(srv):
                 if self.gate():
                     self.stream_audio()
                 return
+            if path == "/api/live.mp3":
+                if self.ticket_gate():
+                    self.stream_mp3()
+                return
             self.reply(404, {"error": "not found"})
 
+        def do_HEAD(self):
+            if urlparse(self.path).path == "/api/live.mp3" and self.ticket_gate():
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def ticket_gate(self):
+            """The stream's address carries a ticket instead of the X-Key header (v1.2.19)."""
+            if not self.gate(need_key=False):
+                return False
+            addr = self.client()
+            if srv.blocked(addr):
+                self.reply(429, {"error": "too many wrong keys; try again in 5 minutes"})
+                return False
+            ticket = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
+            if not srv.ticket_ok(ticket):
+                srv.bad_key(addr)
+                self.reply(401, {"error": "not paired"})
+                return False
+            return True
+
+        def read_json(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(min(n, 4096)) or b"null")
+
         def do_POST(self):
-            if urlparse(self.path).path != "/api/action":
+            path = urlparse(self.path).path
+            if path not in ("/api/action", "/api/stream_ticket", "/api/stream_vol"):
                 return self.reply(404, {"error": "not found"})
             if not self.gate():
                 return
+            if path == "/api/stream_ticket":
+                srv.seen(self.client())
+                return self.reply(200, {"ticket": srv.issue_ticket(), "seconds": REMOTE_TICKET_SECONDS,
+                                        "ffmpeg": bool(srv.ffmpeg)})
+            if path == "/api/stream_vol":
+                try:
+                    body = self.read_json()
+                except (ValueError, OSError):
+                    return self.reply(400, {"error": "bad request"})
+                body = body if isinstance(body, dict) else {}
+                sid, v = body.get("sid"), body.get("value")
+                if not isinstance(sid, str) or not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 200:
+                    return self.reply(400, {"error": "bad request"})
+                return self.reply(200, {"ok": srv.stream_gain(sid, v)})
             try:
-                n = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(min(n, 4096)) or b"null")
+                body = self.read_json()
             except (ValueError, OSError):
                 return self.reply(400, {"error": "bad request"})
             req = check_action(body)
@@ -19273,6 +20167,75 @@ def _remote_handler(srv):
             srv.seen(self.client())
             srv.action_requested.emit(req)
             self.reply(200, {"ok": True})
+
+        def stream_mp3(self):
+            """v1.2.19: the capture as an endless MP3 stream for an <audio> player (keeps playing locked)."""
+            if not srv.audio_allowed:
+                return self.reply(403, {"error": "Listening on the phone is turned off in the Monitor."})
+            if not srv.ffmpeg:
+                return self.reply(503, {"error": "ffmpeg isn't installed on the Monitor's PC."})
+            q = parse_qs(urlparse(self.path).query)
+            wanted = int_or((q.get("rate") or ["16000"])[0], 16000)
+            wanted = wanted if wanted in REMOTE_STREAM_BITRATES else 16000
+            sid = (q.get("sid") or [""])[0][:40]
+            vol = max(0, min(200, int_or((q.get("v") or ["100"])[0], 100)))
+            listener = srv.add_listener(wanted, stream=True, sid=sid, gain=vol / 100.0)
+            if listener is None:
+                return self.reply(503, {"error": f"{REMOTE_MAX_LISTENERS} phones are listening already."})
+            srv.changed.emit()
+            self.close_connection = True
+            stop = threading.Event()
+            try:
+                proc = subprocess.Popen(remote_mp3_command(wanted, REMOTE_STREAM_BITRATES[wanted], srv.ffmpeg),
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, bufsize=0)
+            except OSError as exc:
+                srv.remove_listener(listener)
+                srv.changed.emit()
+                return self.reply(503, {"error": f"couldn't start ffmpeg: {exc}"})
+
+            def feed():
+                try:
+                    remote_pace(listener, proc.stdin.write, wanted, stop)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    stop.set()
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+            threading.Thread(target=feed, daemon=True).start()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("icy-name", "SDS100 Monitor")
+                self.end_headers()
+                while srv.httpd is not None:
+                    data = proc.stdout.read(4096)
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    srv.seen(self.client())
+            except OSError:
+                pass                              # the phone stopped listening
+            finally:
+                stop.set()
+                srv.remove_listener(listener)
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                for pipe in (proc.stdout, proc.stdin):
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+                srv.changed.emit()
 
         def stream_audio(self):
             if not srv.audio_allowed:
@@ -19367,6 +20330,7 @@ button.b:disabled{background:#414750;color:#9ca4b0}
 .row output{width:28px;text-align:right;font-weight:700}
 #listen{width:100%;font-size:16px}
 #listenInfo{color:var(--dim);font-size:13px;margin-top:6px}
+#player{display:none}
 select,input[type=number]{background:#222c38;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:9px;font-size:15px}
 .qk{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
 .qk button{min-height:54px;font-size:13px;padding:6px 2px;line-height:1.15}
@@ -19401,10 +20365,17 @@ select,input[type=number]{background:#222c38;color:var(--text);border:1px solid 
 
 <div class="card">
   <button class="b green" id="listen">▶ LISTEN</button>
-  <div class="row" style="margin-top:8px"><label for="quality">Quality</label>
-    <select id="quality" style="flex:1"><option value="16000">Normal (16 kHz, about 115 MB an hour)</option>
-    <option value="8000">Data saver (8 kHz, about 58 MB an hour)</option></select></div>
+  <audio id="player" preload="none" playsinline></audio>
+  <div class="row" style="margin-top:8px"><label for="lmode">Mode</label>
+    <select id="lmode" style="flex:1"><option value="lock">Keeps playing when locked (delay 2–4 s)</option>
+    <option value="fast">Low delay (stops when the phone locks)</option></select></div>
+  <div class="row"><label for="quality">Quality</label>
+    <select id="quality" style="flex:1"><option value="16000">Normal</option>
+    <option value="8000">Data saver</option></select></div>
+  <div class="note" id="qualityNote"></div>
+  <div class="row"><label for="pvol">PHONE VOL</label><input type="range" id="pvol" min="0" max="200" step="5" value="100"><output id="pvolOut" style="width:44px">100%</output></div>
   <div id="listenInfo">Plays what the Monitor's PC audio capture hears.</div>
+  <div class="hint" style="font-size:12px;opacity:.75;margin-top:4px">PHONE VOL changes only this phone (with the phone's own volume buttons). VOLUME below turns the scanner itself up or down, and with it what is recorded.</div>
 </div>
 
 <div class="card">
@@ -19517,7 +20488,9 @@ function draw(){
   const a=s.audio||{};
   if(!audio.on)$("listenInfo").textContent=!a.allowed?"Listening on the phone is turned off in the Monitor (Settings → Phone remote).":
     !a.capture?"The Monitor's PC audio capture is off. Turn it on in the Scanner Control panel to listen here.":
+    ($("lmode").value==="lock"&&a.lock_stream===false)?"Keeps-playing mode needs ffmpeg on the Monitor's PC (sudo apt install ffmpeg). Low delay works without it.":
     (a.streaming?"Plays the SDS200's network audio through the Monitor.":"Plays what the Monitor's PC audio capture hears.");
+  mediaInfo();
 }
 
 function drawQk(fqk){
@@ -19561,8 +20534,82 @@ $("pairGo").onclick=()=>{const k=$("pairKey").value.trim().replace(/^.*#k=/,"");
   if(!/^[0-9a-f]{32,}$/i.test(k)){$("pairMsg").textContent="That isn't a pairing key.";return;}
   KEY=k;try{localStorage.setItem("sdsKey",KEY);}catch(e){}$("pair").classList.add("hidden");poll();};
 
-// ---- audio: a fetch() stream of small frames, played with Web Audio ----
-const audio={on:false,ctx:null,gain:null,reader:null,next:0,rate:16000,pend:[],pendN:0,got:0,late:0};
+// ---- audio, two ways (v1.2.19) ----
+// "lock": an MP3 stream in an <audio> player. iPhone keeps it playing with the screen locked and shows it on
+//   the lock screen, like ProScan. A ticket from /api/stream_ticket goes in its address (a player can't send
+//   the X-Key header). PHONE VOL is applied by the Monitor, because iPhone ignores a page's player volume.
+// "fast": a fetch() stream of small frames played with Web Audio: less delay, but iPhone stops it when locked.
+const audio={on:false,mode:"",ctx:null,gain:null,reader:null,next:0,rate:16000,pend:[],pendN:0,got:0,late:0,
+  ticket:"",ticketUntil:0,sid:"",retry:0,retryTimer:null,volTimer:null};
+const IOS=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1);
+try{const m=localStorage.getItem("sdsListenMode");$("lmode").value=(m==="lock"||m==="fast")?m:(IOS?"lock":"fast");}catch(e){$("lmode").value=IOS?"lock":"fast";}
+function qualityNote(){$("qualityNote").textContent=$("lmode").value==="lock"?
+  "Normal about 22 MB an hour, Data saver about 14 MB an hour. Lock the phone and it keeps playing.":
+  "Normal about 115 MB an hour, Data saver about 58 MB an hour. Stops when the phone locks.";}
+qualityNote();
+async function getTicket(){
+  const r=await api("/api/stream_ticket",{});
+  audio.ticket=r.ticket||"";audio.ticketUntil=Date.now()+Math.max(60,(r.seconds||3600)-600)*1000;
+  return r;
+}
+function ticketFresh(){return audio.ticket&&Date.now()<audio.ticketUntil;}
+function newSid(){const b=new Uint8Array(8);(window.crypto||{}).getRandomValues?crypto.getRandomValues(b):b.forEach((_,i)=>b[i]=Math.random()*256);
+  return Array.from(b,x=>x.toString(16).padStart(2,"0")).join("");}
+function streamUrl(){return "/api/live.mp3?t="+encodeURIComponent(audio.ticket)+"&sid="+audio.sid+"&rate="+$("quality").value+
+  "&v="+$("pvol").value+"&n="+Date.now();}
+function listening(){$("listen").textContent="■ STOP";$("listen").classList.replace("green","red");}
+async function startStream(){
+  const a=audio,p=$("player");buzz();
+  const s=state&&state.audio;
+  if(s&&s.lock_stream===false){msg("Keeps-playing mode needs ffmpeg on the Monitor's PC. Choose Low delay, or install ffmpeg.",true);return;}
+  if(!ticketFresh()){try{await getTicket();}catch(e){if(e.message!=="not paired")msg("Audio: "+e.message,true);return;}}
+  a.on=true;a.mode="lock";a.retry=0;a.late=0;a.sid=newSid();
+  a.switchAt=Date.now();p.src=streamUrl();listening();$("listenInfo").textContent="Starting…";
+  try{await p.play();}
+  catch(e){
+    if(e&&e.name==="NotAllowedError"){stopListen(true);msg("Tap LISTEN again to start the audio.",true);}
+    else streamTrouble();
+  }
+}
+function streamTrouble(){
+  const a=audio,p=$("player");if(!a.on||a.mode!=="lock")return;
+  a.retry++;clearTimeout(a.retryTimer);
+  $("listenInfo").textContent="Connection lost • trying again…";
+  a.retryTimer=setTimeout(async()=>{
+    if(!a.on)return;
+    if(a.retry>=3||!ticketFresh()){try{await getTicket();}catch(e){}}
+    a.switchAt=Date.now();p.src=streamUrl();p.play().catch(()=>{});
+  },Math.min(15000,1000*Math.pow(2,Math.min(a.retry,4))));
+}
+(function(){
+  const p=$("player");
+  p.addEventListener("playing",()=>{if(audio.on&&audio.mode==="lock"){audio.retry=0;$("listenInfo").textContent="Listening • keeps playing when the phone locks";mediaInfo(true);}});
+  p.addEventListener("waiting",()=>{if(audio.on&&audio.mode==="lock")$("listenInfo").textContent="Buffering…";});
+  p.addEventListener("error",streamTrouble);p.addEventListener("ended",streamTrouble);p.addEventListener("stalled",()=>{if(audio.on&&p.paused)streamTrouble();});
+  p.addEventListener("pause",()=>{if(audio.on&&audio.mode==="lock"&&Date.now()-(audio.switchAt||0)>2000&&!p.ended&&!p.error)stopListen(true);}); // paused from the lock screen
+  p.addEventListener("timeupdate",()=>{
+    const a=audio,b=p.buffered;if(!a.on||a.mode!=="lock"||!b.length)return;
+    const end=b.end(b.length-1),lag=end-p.currentTime;
+    if(lag>6){try{p.currentTime=end-1.5;a.late++;}catch(e){}}   // got behind (a stall): jump to now
+    if(!document.hidden&&lag>=0)$("listenInfo").textContent="Listening • keeps playing when the phone locks • buffer "+lag.toFixed(1)+" s"+(a.late?" • caught up "+a.late+"×":"");
+  });
+})();
+// lock screen and Control Center: what is playing, with play and stop
+function mediaInfo(force){
+  if(!("mediaSession" in navigator))return;
+  const ms=navigator.mediaSession;
+  if(!mediaInfo.ready){mediaInfo.ready=true;
+    const h=(n,f)=>{try{ms.setActionHandler(n,f);}catch(e){}};
+    h("play",()=>{if(!audio.on)startListen();});h("pause",()=>{if(audio.on)stopListen(true);});h("stop",()=>{if(audio.on)stopListen(true);});
+  }
+  if(!audio.on||audio.mode!=="lock"){try{ms.playbackState="paused";}catch(e){}return;}
+  const i=(state&&state.info)||{},ok=v=>v&&v!=="—";
+  const title=[i.Channel,i.Talkgroup,i.Frequency].find(ok)||"SDS100 scanner";
+  const artist=[i.Department,i.System].filter(ok).join(" • ")||(state&&state.model)||"";
+  const sig=title+"|"+artist;if(!force&&sig===mediaInfo.sig)return;mediaInfo.sig=sig;
+  try{if(window.MediaMetadata)ms.metadata=new MediaMetadata({title:title,artist:artist,album:"SDS100 Remote",
+    artwork:[{src:"/icon.svg",sizes:"512x512",type:"image/svg+xml"}]});ms.playbackState="playing";}catch(e){}
+}
 function playChunk(){
   const a=audio,n=a.pendN;if(!n)return;
   const buf=a.ctx.createBuffer(1,n,a.rate),ch=buf.getChannelData(0);let o=0;
@@ -19572,10 +20619,12 @@ function playChunk(){
   if(a.next-now>1.2){a.late++;a.next=now+0.25;return;} // fell more than a second behind: drop and catch up
   const src=a.ctx.createBufferSource();src.buffer=buf;src.connect(a.gain);src.start(a.next);a.next+=buf.duration;
 }
-async function startListen(){
-  const a=audio;buzz();
+function startListen(){return $("lmode").value==="lock"?startStream():startFast();}
+async function startFast(){
+  const a=audio;buzz();a.mode="fast";
   try{
     if(!a.ctx){a.ctx=new (window.AudioContext||window.webkitAudioContext)();a.gain=a.ctx.createGain();a.gain.connect(a.ctx.destination);}
+    a.gain.gain.value=$("pvol").value/100;
     await a.ctx.resume();
     const r=await fetch("/api/audio?rate="+$("quality").value,{headers:{"X-Key":KEY},cache:"no-store"});
     if(r.status===401){needPair("Pair the phone again.");return;}
@@ -19608,19 +20657,37 @@ async function startListen(){
   stopListen(false);
 }
 function stopListen(user){
-  const a=audio;a.on=false;
+  const a=audio;a.on=false;clearTimeout(a.retryTimer);
   if(a.reader){try{a.reader.cancel();}catch(e){}a.reader=null;}
   a.pend=[];a.pendN=0;
   if(a.ctx&&user){a.ctx.suspend();}
+  const p=$("player");if(p.getAttribute("src")){p.pause();p.removeAttribute("src");try{p.load();}catch(e){}}
+  mediaInfo();
   $("listen").textContent="▶ LISTEN";$("listen").classList.replace("red","green");
   draw();
 }
 $("listen").onclick=()=>audio.on?stopListen(true):startListen();
 $("quality").onchange=()=>{try{localStorage.setItem("sdsRate",$("quality").value);}catch(e){}if(audio.on){stopListen(false);setTimeout(startListen,200);}};
+$("lmode").onchange=()=>{try{localStorage.setItem("sdsListenMode",$("lmode").value);}catch(e){}qualityNote();draw();
+  if(audio.on){stopListen(false);setTimeout(startListen,200);}};
 try{const q=localStorage.getItem("sdsRate");if(q)$("quality").value=q;}catch(e){}
+function setPhoneVolume(save){
+  const v=Number($("pvol").value);$("pvolOut").textContent=v+"%";
+  if(audio.gain)audio.gain.gain.value=v/100;
+  if(audio.on&&audio.mode==="lock"&&audio.sid){clearTimeout(audio.volTimer);   // the Monitor turns this phone's stream
+    audio.volTimer=setTimeout(()=>api("/api/stream_vol",{sid:audio.sid,value:v}).catch(()=>{}),250);}
+  if(save){try{localStorage.setItem("sdsPhoneVol",String(v));}catch(e){}}
+}
+$("pvol").oninput=()=>setPhoneVolume(true);
+try{const v=localStorage.getItem("sdsPhoneVol");if(v!==null&&v!=="")$("pvol").value=v;}catch(e){}
+setPhoneVolume(false);
 
-if(!KEY)needPair();
-poll();setInterval(()=>{if(!document.hidden)poll();},500);
+if(!KEY)needPair();else getTicket().catch(()=>{});   // ready before LISTEN, so the tap can start the player at once
+let tick=0;
+poll();setInterval(()=>{tick++;
+  if(!document.hidden)poll();
+  else if(audio.on&&audio.mode==="lock"&&tick%4===0)poll();   // locked: keeps the lock screen's channel name current
+},500);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll();});
 </script></body></html>
 """
@@ -36956,7 +38023,13 @@ class Monitor(QMainWindow):
             silence = str(s.value("pcaudio/silence_dbfs", "-50"))
             self.audio.silence_dbfs = None if silence == "off" else float(silence)
             self.audio.stream_delay = float(s.value("pcaudio/stream_delay", 1.0))
-            self.audio.stream_transport = str(s.value("pcaudio/stream_transport", "auto"))
+            transport = str(s.value("pcaudio/stream_transport", "udp"))
+            self.audio.stream_transport = transport if transport in ("ffmpeg", "tcp") else "udp"
+            try:
+                port = int(s.value("pcaudio/stream_port", STREAM_PORT_FIRST))
+            except (TypeError, ValueError):
+                port = STREAM_PORT_FIRST
+            self.audio.stream_port = min(max(port, 1024), 65535 - STREAM_PORT_COUNT)
             self.audio.stream_path = str(s.value("pcaudio/stream_path", SCANNER_RTSP_PATH))
         self.setWindowTitle(f"SDS100 Monitor v{VERSION}")
         icon_file = Path(__file__).with_name("sds100-monitor.svg")
@@ -38147,6 +39220,9 @@ class Monitor(QMainWindow):
                 menu.addAction("Alert When This Talkgroup Is Active",
                                lambda: self.add_alert_rule("Talkgroup", "is", row[7]))
             menu.addAction("View Reception Details…", lambda: show_reception_details(self, row, self.history_search.setText))
+            incidents = menu.addMenu("Incidents")                                   # v1.2.18
+            incidents.addAction("New Incident from This Call…", lambda: self.incident_from_history(row, "new"))
+            incidents.addAction("Add This Call to an Incident…", lambda: self.incident_from_history(row, "add"))
             menu.addAction("Export Selected Record…", lambda: export_csv_rows(self, [row]))
             recording = find_recording(row)
             play = menu.addAction("Play Recording" if recording else "Play Recording (none saved)",
@@ -38167,6 +39243,16 @@ class Monitor(QMainWindow):
         menu.addAction("Open Today's CSV File", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(daily_log_path(datetime.now()))))).setEnabled(daily_log_path(datetime.now()).exists())
         menu.addAction("Open History Folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(DAILY_LOG_DIR))))
         menu.exec(self.table.viewport().mapToGlobal(point))
+
+    def incident_from_history(self, row, how):
+        """v1.2.18: a reception history row → Incidents, on its day."""
+        day = str(row[0])[:10]
+        self.open_analysis("incidents_window", IncidentsWindow)
+        window = self.incidents_window
+        if not window.show_day(day):
+            QMessageBox.information(self, "Incidents", f"There is no history for {day}.")
+            return
+        window.from_history(f"{row[0]}|{row[5]}", how)
 
     def visible_history_rows(self):
         return [[self.table.item(r, c).text() if self.table.item(r, c) else ""
@@ -39145,16 +40231,20 @@ class Monitor(QMainWindow):
     def start_network_audio(self):
         """INPUT → SDS200 network audio: record the scanner's RTSP stream."""
         try:
-            url = rtsp_url(self.lan_address(), self.audio.stream_path)
-        except ValueError:
-            self.set_audio_status("Network audio needs the SDS200's IP address: choose Link → "
-                                  "Network (SDS200) at the top and enter it.", error=True)
+            url = rtsp_url("" if is_full_rtsp_url(self.audio.stream_path) else self.lan_address(),
+                           self.audio.stream_path)
+        except ValueError as exc:
+            self.set_audio_status(str(exc) if is_full_rtsp_url(self.audio.stream_path) else
+                                  "Network audio needs the SDS200's IP address: choose Link → "
+                                  "Network (SDS200) at the top and enter it, or put a full rtsp:// "
+                                  "address in Settings → PC audio capture → Stream.", error=True)
             self.pc_audio_enable.setChecked(False)
             return
         if self.audio.start_stream(url):
             mode = "mono"
             self.set_audio_status(
-                f"Listening to {url} (saving {self.audio.bitrate} {mode} MP3). "
+                f"Listening to the {stream_source_name(stream_host(url), stream_port_of(url))[4:]} "
+                f"(saving {self.audio.bitrate} {mode} MP3). "
                 "Waiting for a reception…"
                 + ("" if getattr(self, "connected", False) else " Connect to the scanner to start recording."))
         else:
@@ -41214,6 +42304,7 @@ class Monitor(QMainWindow):
                                    "off" if a.silence_dbfs is None else a.silence_dbfs)
             self.settings.setValue("pcaudio/stream_delay", a.stream_delay)
             self.settings.setValue("pcaudio/stream_transport", a.stream_transport)
+            self.settings.setValue("pcaudio/stream_port", a.stream_port)
             self.settings.setValue("pcaudio/stream_path", a.stream_path)
             self.settings.setValue("pcaudio/enabled", self.pc_audio_enable.isChecked())
             if self.pc_audio_device.currentIndex() >= 0:

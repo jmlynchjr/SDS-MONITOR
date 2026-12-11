@@ -24,7 +24,7 @@ It shows what the scanner is receiving, keeps a searchable reception history, re
 - **Places and GPS:** keeps the scanner's location updated from a GPS receiver or your phone, and maps the places mentioned in transcripts (OpenStreetMap).
 - **SDS-Manager link:** with [SDS-Manager](https://github.com/jmlynchjr/SDS-Manager) (a separate program for the scanner's Favorites Lists) installed, right-click a reception → **Edit in Manager…** or **Add to Favorites List in Manager…**; quick key names, number tags and scan profiles come from SDS-Manager, and a warning shows when the scanner is out of date.
 - **Plasma widget:** the Scanner Information panel as a KDE Plasma 6 widget, on a panel (channel and frequency, click for the full panel) or the desktop, with Hold, Scan and Avoid buttons. The .deb installs it; add it with **Add Widgets…** → "SDS100".
-- **Phone remote:** the scanner display, controls and live audio in your phone's browser, served by the Monitor on your home Wi-Fi (or through a VPN).
+- **Phone remote:** the scanner display, controls and live audio in your phone's browser, served by the Monitor on your home Wi-Fi (or through a VPN); the audio keeps playing with the phone locked.
 - **Themes:** light, dark, night red and accent colours, plus themes with frames of their own: Starship console, CRT green and amber (with scanlines), LCD (7-segment font), 80s neon, Punk, Radar, Field radio, Nixie, Vintage receiver and Glass cockpit. Full screen, the title bar, fonts and text size can be set, and saved together as appearance profiles.
 - **Extras:** a USB macro keypad and a built-in update check.
 
@@ -39,7 +39,7 @@ apt installs what it needs (PyQt6 and pyserial; Qt Multimedia and ffmpeg are rec
 
 Connect the SDS100 by USB and choose **Serial Port** on the scanner when it asks.
 
-**SDS200 over the network:** at the top of the window choose **Link → Network (SDS200)** and type the scanner's IP address (from its network settings). To record its audio without a cable, choose **SDS200 network audio (RTSP)** as the INPUT in PC AUDIO CAPTURE. The Monitor talks to the scanner on UDP port 50536 and receives its audio over RTSP (port 554), so these must not be blocked between the PC and the scanner. (Network support is new in 1.1.89 and not yet tested on a real SDS200; reports are welcome.)
+**SDS200 over the network:** at the top of the window choose **Link → Network (SDS200)** and type the scanner's IP address (from its network settings). To record its audio without a cable, choose **SDS200 network audio (RTSP)** as the INPUT in PC AUDIO CAPTURE. The Monitor talks to the scanner on UDP port 50536 and receives its audio over RTSP (port 554), with the audio itself arriving on UDP ports 50000–50009, so these must not be blocked between the PC and the scanner (with ufw: `sudo ufw allow from <scanner address> to any port 50000:50009 proto udp`). The Monitor makes the RTSP connection itself, the way VLC does (`rtsp_audio.py`), because the SDS200 rejects ffmpeg's requests. If the scanner refuses the audio connection, switch it off and on. (Network support is new in 1.1.89; 1.2.17 has fixes from the first report with a real SDS200, and reports are welcome.)
 
 Other distributions: install PyQt6 and pyserial for Python 3 and run `python3 sds100_monitor.py` from this folder (or `bash install.sh` to add a menu entry).
 

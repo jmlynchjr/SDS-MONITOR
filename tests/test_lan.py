@@ -192,7 +192,7 @@ class NetworkAudioTests(unittest.TestCase):
         cmd = mon.AudioCapture.stream_command("rtsp://10.0.0.7:554/au:scanner.au")
         self.assertEqual(cmd[cmd.index("-i") + 1], "rtsp://10.0.0.7:554/au:scanner.au")
         self.assertEqual(cmd[-5:], ["-ar", "8000", "-f", "s16le", "pipe:1"])
-        self.assertNotIn("-rtsp_transport", cmd)
+        self.assertEqual(cmd[cmd.index("-rtsp_transport") + 1], "udp")    # 1.2.17: UDP only
         tcp = mon.AudioCapture.stream_command("rtsp://x/y", "tcp")
         self.assertEqual(tcp[tcp.index("-rtsp_transport") + 1], "tcp")
 

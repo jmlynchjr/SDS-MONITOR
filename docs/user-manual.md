@@ -1,12 +1,12 @@
 # SDS100 Monitor User Manual
 
-Version 1.2.16 · by J. Lynch, developed with the help of AI (Anthropic's Claude) · [PDF with each release](https://github.com/jmlynchjr/SDS-MONITOR/releases)
+Version 1.2.20 · by J. Lynch, developed with the help of AI (Anthropic's Claude) · [PDF with each release](https://github.com/jmlynchjr/SDS-MONITOR/releases)
 
 Use the outline button (☰) at the top right of this file to jump to a chapter.
 
 ## About this manual
 
-This manual describes **SDS100 Monitor version 1.2.16**, a Linux program for monitoring and controlling a Uniden SDS100 scanner from a PC over its USB cable. It also works with the SDS150, and with the SDS200 over USB or its network port (chapter 3). It runs on desktop Linux PCs and on the Raspberry Pi (chapter 25).
+This manual describes **SDS100 Monitor version 1.2.20**, a Linux program for monitoring and controlling a Uniden SDS100 scanner from a PC over its USB cable. It also works with the SDS150, and with the SDS200 over USB or its network port (chapter 3). It runs on desktop Linux PCs and on the Raspberry Pi (chapter 25).
 
 The chapters follow the program's menus and panels. Chapters 1 to 4 cover installing, connecting and the main window, and are worth reading first. The rest can be read as you need them.
 
@@ -67,7 +67,7 @@ SDS100 Monitor connects to the SDS100's USB port and reads the scanner's status 
 ### What you need
 
 - A PC running Linux with **Python 3.10 or newer**. The program is developed on **Kubuntu**; the install steps here are for Kubuntu and other Debian- and Ubuntu-based systems, including **Raspberry Pi OS** (chapter 25).
-- A Uniden **SDS100** or **SDS150** and its USB cable, or an **SDS200** connected by USB or to your network. The program is written for the SDS100; a user has confirmed that it works with the SDS150 as it is. The SDS200's network connection (chapter 3) is new in version 1.1.89 and hasn't been tested on a real SDS200 yet.
+- A Uniden **SDS100** or **SDS150** and its USB cable, or an **SDS200** connected by USB or to your network. The program is written for the SDS100; a user has confirmed that it works with the SDS150 as it is. The SDS200's network connection (chapter 3) is new in version 1.1.89; its network audio works with a real SDS200 from version 1.2.17.
 - Python 3 with PyQt6 and pyserial, installed from the system packages (see chapter 2).
 - Optional, for some features:
   - **PC audio capture:** a cable from the scanner's headphone jack to the PC's line-in or a USB sound card, plus Qt Multimedia and `ffmpeg`. An SDS200 on the network can send its audio over the network instead, with no cable (chapter 9).
@@ -99,7 +99,7 @@ SDS100 Monitor is installed as a Debian package, which apt sets up together with
 1. Download `sds100-monitor_<version>_all.deb` from the project's releases page, **github.com/jmlynchjr/SDS-MONITOR/releases**.
 2. In a terminal, in the folder you downloaded it to, run:
 
-   `sudo apt install ./sds100-monitor_1.2.16_all.deb`
+   `sudo apt install ./sds100-monitor_1.2.20_all.deb`
 
    (use the version you downloaded). apt also installs PyQt6 and pyserial if they're missing, and Qt Multimedia and `ffmpeg`, which PC audio capture needs (chapter 9).
 
@@ -212,7 +212,7 @@ Everything then works as over USB: the information panel, keypad, waterfall, pus
 - The USB port and the network address are kept separately, so you can switch **Link** back and forth without typing either again. Disconnect before changing **Link**.
 
 > [!NOTE]
-> Network support was added in version 1.1.89 and checked against a simulated SDS200, but not yet on a real one. If something doesn't work, please report it (chapter 23), with a Command Console log if you can (chapter 28).
+> Network support was added in version 1.1.89. A user with a real SDS200 has controlled it over the network; its network audio needed the changes in version 1.2.17 (chapter 9). If something doesn't work, please report it (chapter 23), with a Command Console log if you can (chapter 28).
 
 ### Push updates
 
@@ -430,6 +430,7 @@ Right-click a reception for:
 - **Hold on This Frequency** (tunes there with Quick Search Hold, chapter 6);
 - **Alert When This Channel Is Active** and **Alert When This Talkgroup Is Active** (chapter 7);
 - **View Reception Details…** and **Export Selected Record…**;
+- **Incidents ▸ New Incident from This Call…** and **Add This Call to an Incident…** (chapter 12);
 - **Play Recording**, if PC audio capture saved one (chapter 9), and **Play SDRTrunk Recording** for a call SDRTrunk heard too;
 - a submenu for each unit heard during the reception, with **Name This Unit…** and the other unit actions.
 
@@ -734,20 +735,30 @@ While a transmission is being recorded, the status bar shows a green ● **PC AU
 
 ### SDS200 network audio
 
-An SDS200 on the network sends its own audio as an RTSP stream, so no audio cable to the PC is needed. In **PC AUDIO CAPTURE**, choose **SDS200 network audio (RTSP)** as the **INPUT** (it's the last entry), then tick **Record each transmission**. The program uses the address in **Link → Network (SDS200)** (chapter 3), and `ffmpeg` receives the stream. Recordings, transcription and Rdio Scanner work as with a sound card.
+An SDS200 on the network sends its own audio as an RTSP stream, so no audio cable to the PC is needed. In **PC AUDIO CAPTURE**, choose **SDS200 network audio (RTSP)** as the **INPUT** (it's the last entry), then tick **Record each transmission**. The program uses the address in **Link → Network (SDS200)** (chapter 3) and receives the stream itself, the way VLC does. Recordings, transcription, Rdio Scanner and the phone remote work as with a sound card.
 
-**Settings → PC audio capture** has three settings for it, under *SDS200 network audio*:
+**Settings → PC audio capture** has four settings for it, under *SDS200 network audio*:
 
 | Setting | What it does |
 |---|---|
 | **Extra delay** | The stream reaches the PC a little after the scanner reports the call, so recording carries on this much longer (default 1 s). Raise it if the last words are cut off. |
-| **Transport** | **Automatic** tries UDP, then TCP. Choose **TCP** if the audio breaks up. |
-| **Stream** | The stream's name on the scanner, normally `au:scanner.au`. |
+| **Transport** | **Built in, UDP (for the SDS200)**, to begin with. **ffmpeg, UDP** and **ffmpeg, TCP** are for other RTSP sources: the SDS200 rejects ffmpeg's requests (*400 Bad Request*), and the Monitor then switches back to the built-in client by itself. |
+| **Audio ports** | The audio arrives on 10 UDP ports from this one (50000–50009 to begin with). The page shows the command that allows them through a firewall. |
+| **Stream** | Its name on the scanner, normally `au:scanner.au`. Or a full address with any port, for a relay such as MediaMTX: `rtsp://192.168.0.2:8554/sds200` (Transport **ffmpeg, TCP**). |
 
-If the stream drops, or sends nothing for 10 seconds, the program starts it again by itself (5, 10 … 30 seconds apart) and the panel says so. Connecting to a different address moves the stream to it.
+The panel says what is happening, naming the scanner's address:
+- If no audio has arrived after 30 seconds, it says so, with the firewall command for the audio ports. It keeps waiting, and starts the stream again after 2 minutes without audio.
+- If the stream ends or can't be opened, it tries again after 10, 20, 40, then every 60 seconds.
+- If the scanner **refuses the audio connection**, its audio server has stopped answering, which can happen after a connection was broken off: switch the scanner off and on. The Monitor tries again once a minute and carries on by itself.
+
+The Monitor always ends the stream properly, telling the scanner it is leaving, so the scanner keeps accepting connections. Connecting to a different address moves the stream to it.
+
+**Through a relay (1.2.20).** A relay such as MediaMTX can take the scanner's stream once and pass it on to several programs (the Monitor, ProScan, VLC), so only the relay connects to the scanner. Put the relay's full address in **Stream**, for example `rtsp://192.168.0.2:8554/sds200`, and choose Transport **ffmpeg, TCP**. The SDS200's address isn't needed for the audio then, and the panel's messages name the relay and its port. If `ffplay -rtsp_transport tcp -nodisp <address>` plays the stream on this PC, the Monitor can record it.
+
+To try the stream without the Monitor, run `python3 /opt/sds100-monitor/rtsp_audio.py -v rtsp://<address>:554/au:scanner.au > /tmp/scanner.raw` and stop it with Ctrl+C. It shows the conversation with the scanner; `ffmpeg -f s16le -ar 8000 -ac 1 -i /tmp/scanner.raw /tmp/scanner.wav` makes what it received playable.
 
 > [!CAUTION]
-> The PC must be able to reach the scanner on UDP port 50536 (control) and port 554 (RTSP audio). A firewall on the PC, such as ufw, can block the replies.
+> The PC must be able to reach the scanner on UDP port 50536 (control) and TCP port 554 (RTSP), and the audio comes back on UDP ports 50000–50009. A firewall on the PC, such as ufw, can block them: `sudo ufw allow from <scanner address> to any port 50000:50009 proto udp`.
 
 ### Files and tags
 
@@ -830,8 +841,8 @@ The page has:
 | Part | What it does |
 |---|---|
 | **Scanner screen** / **Information** | A live copy of the scanner's display, with the alert LED; or the channel, frequency, talkgroup, unit, system, department, site, list, RSSI, hold, battery and reception time. |
-| **LISTEN** | Plays what PC audio capture hears (or the SDS200's network audio) on the phone, about a quarter of a second behind. **Quality:** **Normal** (16 kHz, about 115 MB an hour) or **Data saver** (8 kHz, about 58 MB an hour). |
-| **Controls** | **SCAN**, **CH HOLD**, **SYS HOLD**, **DEPT HOLD**, **◀ CH**, **CH ▶**, **AVOID** and **UN-AVOID** (the phone asks first), and **VOLUME** and **SQUELCH** sliders. |
+| **LISTEN** | Plays what PC audio capture hears (or the SDS200's network audio) on the phone. **Mode:** **Keeps playing when locked** (2–4 s behind; Normal about 22 MB an hour, Data saver about 14 MB) or **Low delay** (a quarter of a second behind; 115 or 58 MB an hour). **PHONE VOL** (0–200%) changes the volume on this phone only. |
+| **Controls** | **SCAN**, **CH HOLD**, **SYS HOLD**, **DEPT HOLD**, **◀ CH**, **CH ▶**, **AVOID** and **UN-AVOID** (the phone asks first), and **VOLUME** and **SQUELCH** sliders. VOLUME turns the scanner itself up or down, and with it what PC audio capture records. |
 | **Keypad** | Every key of the Monitor's keypad (chapter 6): System, Dept, Channel, Menu, Func, Avoid, the knob, 0–9, ./No, E/Yes, Replay, Light and Range. |
 | **Quick keys** | The Favorites List quick keys, with their names from SDS-Manager. Green keys are scanned; tap one to turn it on or off. **READ FROM SCANNER** reads them again. |
 | **Number tag** | Go to a list / system / channel number tag (chapter 6), or pick one of the items that have number tags in SDS-Manager. |
@@ -843,7 +854,7 @@ The page follows the scanner twice a second. Presses go to the scanner as if mad
 1. In **Tools → Phone Remote…**, tick **Turn on the phone remote** and press **Apply**. It is off until you do.
 2. Put the phone on the same Wi-Fi as the PC. To use it away from home, install **Tailscale** on the PC and the phone and sign in to both (see *Away from home* under Rdio Scanner, above).
 3. Under **PAIR A PHONE**, choose the **Address**. Tailscale's address is listed first and works at home too, so pairing with it is enough. Scan the QR code with the phone's camera: the page opens in the browser and the phone is paired. It keeps the key itself.
-4. On Android, in Chrome: **⋮ → Add to Home screen**.
+4. On Android, in Chrome: **⋮ → Add to Home screen**. On an iPhone, open it in Safari.
 
 | Setting or button | What it does |
 |---|---|
@@ -859,7 +870,16 @@ A phone pairs once for each address it uses: pairing over the home network doesn
 
 #### Listening
 
-LISTEN plays what PC audio capture hears, so capture must be on in the Scanner Control panel (*Setup*, above); the page says so when it isn't. Listening doesn't change recording, transcription or anything else, and up to 4 phones can listen at once. If the phone's connection can't keep up, the page skips ahead to stay close to live, and says how often it did. Android may stop the sound when the screen turns off; keep the page open and in front if it does.
+**LISTEN** plays what PC audio capture hears, so capture must be on in the Scanner Control panel (*Setup*, above); the page says so when it isn't. Listening doesn't change recording, transcription or anything else, and up to 4 phones can listen at once. Use **PHONE VOL** (or the phone's own volume buttons) to make it louder or quieter: the **VOLUME** slider changes the scanner, so the room the scanner is in hears it too, and recordings get louder or quieter.
+
+**Mode** (the phone remembers it):
+
+| Mode | How it works |
+|---|---|
+| **Keeps playing when locked** | The choice on iPhones and iPads. Plays an MP3 stream, the way ProScan does, so it carries on with the screen locked or in other apps, and the lock screen and Control Center show the channel and system with play and stop. About 2–4 seconds behind; it catches up and reconnects by itself. Needs `ffmpeg` on the PC. PHONE VOL is applied by the Monitor (iPhone doesn't let a page set its player's volume), so a change takes a second or two to be heard. |
+| **Low delay** | The choice on other phones. About a quarter of a second behind, skipping ahead when the connection can't keep up, but iPhone stops it when the screen locks (Android may too). |
+
+Tap **LISTEN** each time the page opens: phones only start sound from a tap.
 
 > [!CAUTION]
 > The phone remote answers only this PC's own networks and VPN addresses (home network, Tailscale, WireGuard); requests from internet addresses are refused unless **Allow any address** is ticked. Don't forward the port on your router: use a VPN instead. Every request except the page itself needs the pairing key, and 20 wrong keys from one address in a minute lock it out for 5 minutes. The connection isn't encrypted on your home Wi-Fi; over Tailscale or WireGuard it is.
@@ -1344,23 +1364,41 @@ When a call's transcript is split by speaker (chapter 10), a step goes only to t
 
 **Units over time.** On this tab, each unit gets a bar from its first call to its last: grey while it is only heard, then **en route**, **on scene** and **transporting** from the call that said so, until **back in service** (✓). Small marks show the unit's calls. A unit on scene or transporting with no *back in service* stays so until the incident ends. Hover over the bars for a reminder of the colours.
 
-The timeline (**Calls**) shows time, +minutes, talkgroup, units, length, the **ten codes** decoded in each call, and the transcript. Below the timeline are the **places** mentioned in the incident's calls; **SHOW PLACES ON MAP** opens the map on them, even for an older day. Double-click a call to play it, and right-click for unit names and profiles. Search covers headlines, words said, talkgroups and units. **EXPORT INCIDENT…** saves an incident as text or CSV, with its headline, step-by-step summary and codes. Today's incidents refresh every minute.
+The timeline (**Calls**) shows time, +minutes, talkgroup, units, length, the **ten codes** decoded in each call, and the transcript. Below the timeline are the **places** mentioned in the incident's calls; **SHOW PLACES ON MAP** opens the map on them, even for an older day. Double-click a call to play it, and right-click for unit names and profiles. Search covers headlines, words said, ten codes and their meanings, talkgroups, units and times; every word you type must match, in any order (*10-89 medic*). **EXPORT INCIDENT…** saves an incident as text or CSV, with its headline, step-by-step summary and codes. Today's incidents refresh every minute.
 
 **Editing a transcript.** On the **Calls** tab, right-click a call → **Edit Transcript…**, or select it and press **EDIT TRANSCRIPT…**. Correct what was said (**▶ PLAY** plays the call while you type) and press **SAVE**. It is saved as a correction, the same as **SAVE CORRECTION** in Transcription (chapter 10), and the incident is worked out again with your words, so its headline, type, steps and ten codes follow. A recorded call that wasn't transcribed can be given a transcript the same way; a call with no recording can't.
 
-**Fixing incidents.** Calls are joined automatically, so now and then two incidents run together or one is split. Right-click to fix it:
+**Fixing incidents.** Calls are joined automatically, so now and then two incidents run together, one is split, or calls that belong together are in no incident. The buttons under the summary line fix that:
+
+| Button | What it does |
+|---|---|
+| **NEW INCIDENT FROM CALLS…** | Lists the day's calls, those in no incident first (**All calls** shows every call). Tick the calls that belong together and press **MAKE INCIDENT**. A ticked call that was in another incident leaves it. |
+| **ADD CALLS…** | Adds the calls you tick to the incident selected. A call in another incident moves over. |
+| **SPLIT OFF CALLS…** | Lists the calls of the incident selected. The ones you tick become an incident of their own; the rest stay together. |
+| **MERGE…** | Merges the incidents selected: Ctrl+click two or more in the list first. With one selected, it opens a list of the day's other incidents to search (below). |
+
+The lists of calls have a search box (every word must match: words said, talkgroup, unit, the incident a call is in, a time such as *14:05*), **TICK ALL SHOWN** and **UNTICK ALL SHOWN**, and show how many calls are ticked. Double-click a call to tick or untick it.
+
+**Merging incidents hours apart.** Right-click an incident → **Merge with Other Incidents… (search)** lists every other incident of the day, nearest in time first, with a search box. Type what the other incident has in common with this one, for example a ten code (*10-89*), a street, a unit or a talkgroup, select one or more (Ctrl+click) and press **MERGE**. Incidents can only be merged with others on the same day.
+
+Right-click for the same and more:
 
 | Right-click on | Choice | What it does |
 |---|---|---|
 | An incident | **Edit Headline…** | Your own headline. Leave it empty to go back to the automatic one. |
-| An incident | **Merge with Another Incident…** | Joins two incidents; the ones nearest in time are listed first. |
+| Two or more selected incidents | **Merge the … Selected Incidents** | Merges them into one. |
+| An incident | **Merge with Other Incidents… (search)** | Merges it with the incidents you choose from a list you can search (above). |
+| An incident | **Add Calls to This Incident…**, **Split Off Calls…** | As the buttons above. |
 | An incident | **Hide (Not an Incident)** | Hides it here, in Search Everything and in the daily report. **Show hidden** lists hidden incidents again, with **Show Again**. |
 | An incident | **Undo My Changes to This Incident** | Puts it back as it was worked out, including calls taken out and splits next to it. |
 | A call in the timeline | **Take This Call Out of the Incident** | The call joins no incident. |
 | A call in the timeline | **Start a New Incident from This Call** | Splits the incident: this call and the ones after it become a new incident. |
+| A call in the timeline | **Move This Call to Another Incident…** | Moves it to an incident you choose from a list you can search. |
+| A call in the timeline | **Make This Call an Incident of Its Own** | Takes it out and makes it an incident by itself. |
+| A reception in the history (chapter 5) | **Incidents ▸ New Incident from This Call…**, **Add This Call to an Incident…** | Opens Incidents on that day, with the call ticked, or with the list of incidents to add it to. |
 
 - Fixes are kept for each day in `~/SDS100Monitor/incident_edits.json`, by each call's start time and channel, so they stay when the incidents are worked out again.
-- An incident you changed is kept even with fewer calls than **At least … calls**, and its notes say *changed by you*.
+- An incident you changed is kept even with fewer calls than **At least … calls**, and its notes say *changed by you*. So are the calls left behind when you split off or move calls: they stay together as they were.
 - Your fixes are used everywhere incidents appear, including the daily report.
 
 **Incident accuracy.** **History → Incident Accuracy…** measures how well calls are joined, using your fixes. For each day you fixed something, it works the incidents out without and with your fixes and compares them:
@@ -2240,7 +2278,7 @@ The program also checks quietly 20 seconds after it starts. If there's an update
 
 ## 24. Testing the program
 
-SDS100 Monitor comes with its own automated tests, about 670 of them, which check that its parts still work: the windows and the Settings window, the connection, push updates against a simulated scanner, the SDS200 network connection against a simulated SDS200, the battery reading, reception logging, transcripts, the Live Transcript, unsure words and the AI assistant (against a stand-in for Ollama and Claude), Weather and Tone-Out alerts (all the way to the desktop and phone), the phone remote (its pairing, controls and audio stream), GPS, alerts and search, themes (including the readability of every colour in the framed themes), ten codes, reports, the update check and the install scripts. To run them:
+SDS100 Monitor comes with its own automated tests, about 750 of them, which check that its parts still work: the windows and the Settings window, the connection, push updates against a simulated scanner, the SDS200 network connection and its audio against a simulated SDS200 that answers as the real one does, the battery reading, reception logging, transcripts, the Live Transcript, unsure words and the AI assistant (against a stand-in for Ollama and Claude), Weather and Tone-Out alerts (all the way to the desktop and phone), the phone remote (its pairing, controls and both audio streams), GPS, alerts and search, themes (including the readability of every colour in the framed themes), ten codes, reports, the update check and the install scripts. To run them:
 
 `bash /opt/sds100-monitor/run_tests.sh`
 
@@ -2279,7 +2317,7 @@ Use **Raspberry Pi OS 64-bit, with desktop** (Bookworm or newer), on a good micr
 
 3. Download `sds100-monitor_<version>_all.deb` on the Pi (from the releases page in its web browser, or copy it over), and install it in a terminal, in the folder you downloaded it to:
 
-   `sudo apt install ./sds100-monitor_1.2.16_all.deb`
+   `sudo apt install ./sds100-monitor_1.2.20_all.deb`
 
    The package is the same one as for a PC: it's pure Python, marked *all* for every processor.
 
@@ -2538,7 +2576,15 @@ Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is o
 
 **GQRX: *GQRX not reachable*, or nothing is logged.** Turn on **Remote control** in GQRX and check the port (7356). If **Settings → GQRX** says the squelch is off, set GQRX's squelch above the noise. If receptions are logged but have no recordings, press **UDP** in GQRX's Audio panel and check that its port matches the Monitor's (7355); recordings that play too slow mean GQRX's UDP stereo option is on.
 
-**SDS200 network audio: no sound, or the endings are cut off.** Try **Transport: TCP** in Settings → PC audio capture, then raise **Extra delay**. To check the stream on its own, open `rtsp://<address>:554/au:scanner.au` in VLC. The audio needs `ffmpeg` (`sudo apt install ffmpeg`).
+**SDS200 network audio: no sound.** Check that **Transport** is **Built in, UDP (for the SDS200)** in Settings → PC audio capture: the SDS200 rejects ffmpeg's requests with *400 Bad Request*. If the panel says no audio has arrived, a firewall on the PC may block the audio ports: `sudo ufw allow from <scanner address> to any port 50000:50009 proto udp`. To check the stream on its own, open `rtsp://<address>:554/au:scanner.au` in VLC, or run `python3 /opt/sds100-monitor/rtsp_audio.py -v rtsp://<address>:554/au:scanner.au > /tmp/scanner.raw` (chapter 9).
+
+**SDS200 network audio: refused the audio connection.** The scanner's audio server has stopped answering, which can happen after a connection was broken off (by another program, a crash, or a test with `nc`). Switch the scanner off and on; the Monitor connects again by itself within a minute.
+
+**Network audio through a relay (MediaMTX) never connects.** Put the relay's **full** address in **Stream** (`rtsp://192.168.0.2:8554/sds200`) and choose Transport **ffmpeg, TCP**; before 1.2.20, the Monitor always connected to the scanner itself on port 554, whatever Stream said.
+
+**SDS200 network audio: the endings are cut off.** Raise **Extra delay** in Settings → PC audio capture.
+
+**Phone remote: the sound stops when the iPhone locks.** Choose **Mode → Keeps playing when locked** under LISTEN (1.2.19 or later), in Safari. A page added to the Home Screen may behave differently; use a Safari tab if it does.
 
 **Transcription doesn't start.** Install `python3-venv`, then use **INSTALL ENGINE** in Settings → Transcription. The first call after installing or changing model waits for the model to download.
 
