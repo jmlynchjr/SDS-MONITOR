@@ -2,6 +2,92 @@
 
 Newest first. Versions before 1.1.47 were tested by hand on a real SDS100; from 1.1.47 on, every version also passes the automated tests.
 
+## v26.12.13c: frameless windows move on every desktop
+
+- **Fixed:** the floating Live Transcript window couldn't be dragged on GNOME under Wayland (it moved on KDE). Wayland doesn't let a window move itself, and GNOME ignored Qt's own dragging of the frameless panel. Dragging its title bar now asks the window manager to move it: the standard Wayland request, which every compositor implements, or the EWMH request on X11.
+- **Fixed:** with the title bar hidden (View → Title bar), the main window couldn't be moved on X11 window managers without EWMH, such as twm, or with no window manager at all. Both frameless windows now follow the mouse themselves wherever the window manager can't move them.
+- **Checked on X11** by dragging both windows with the mouse under no window manager, twm, Openbox and Fluxbox: each moved to where it was dragged.
+- **Unchanged:** docked, the title bar still drags the panel out of the main window. To dock a floating panel, use its dock button or double-click the title.
+- New tests (4).
+
+## v26.12.13b: the weather radio's status keeps itself up to date
+
+- **Fixed:** Settings → Weather alerts (SAME) went on saying "No audio from the SDR yet" after the audio had started. It was only ever set when rtl_fm started. The status now refreshes every 2 seconds.
+- **New: the audio level** (in dBFS) shows in the status while the SDR is sending audio, so you can see it's really receiving. If the audio stops, the status says for how long.
+- New test (1).
+
+## v26.12.13a: weather alerts from an SDR of their own (GQRX is free again)
+
+- **Changed: weather alerts (SAME) no longer use GQRX.** The Monitor now runs an RTL-SDR of its own with `rtl_fm` (`sudo apt install rtl-sdr`) and decodes NOAA Weather Radio alerts from it. GQRX is free to follow the scanner or scan, and the scanner can keep Weather Alert Priority off, so its calls aren't clipped.
+- **Settings → Other receivers → Weather alerts (SAME):**
+  - **NOAA Weather Radio frequency:** a list of all seven, 162.400 to 162.550 MHz with their WX channel numbers. Your transmitter's frequency is listed by county at weather.gov/nwr.
+  - **SDR:** a list of the RTL-SDRs plugged in, by serial number, so it stays the same SDR when you plug in others. Choose one nothing else uses (readsb, GQRX and SDRTrunk each hold theirs). If two SDRs share a serial number, the page says how to give one a new one (`rtl_eeprom -s`).
+  - **SDR gain** (automatic by default) and **frequency correction** (ppm, for an SDR that's off frequency).
+  - **Play alerts aloud:** for an alert you alert on, the attention tone and the spoken message play through this computer's speakers until the end-of-message (on by default; uses `aplay`).
+  - Counties, which alerts to alert on, and recording and transcribing the message are as before. The message is recorded from the SDR's audio into the reception history as NOAA Weather Radio.
+- **Status on the page:** listening (frequency and SDR), no audio yet, the SDR in use by another program, not plugged in, or rtl_fm missing. If rtl_fm stops, the Monitor tries again every 30 seconds.
+- **Removed:** decoding from GQRX's audio, and "Unmute GQRX for alerts" with its volume setting (26.12.12a–c).
+- The package now also recommends `rtl-sdr` and `alsa-utils`.
+- New tests (7) with stand-ins for `rtl_fm`, `rtl_test` and the audio player. The alert is decoded from audio, played, recorded, and the SDR is chosen by serial number. Also checked with real Qt.
+
+## v26.12.12c: GQRX unmutes for weather alerts
+
+- **New: Unmute GQRX for alerts** (Settings → Other receivers → Weather alerts (GQRX)). GQRX can now stay muted all the time, like a weather-alert radio: GQRX sends its UDP audio before its volume control, so the Monitor still hears every alert.
+  - For an alert that matches your counties and events, the Monitor unmutes GQRX so you hear the 1050 Hz attention tone and the spoken message. The header itself is over by the time it has been read (about 3 seconds).
+  - **GQRX volume during an alert:** keep GQRX's volume (the default), or choose one from -80 to 50 dB.
+  - At the end-of-message (NNNN), or after 3 minutes if none comes, GQRX gets back the mute and volume it had before. If it wasn't muted, it stays unmuted. A second alert during the first keeps the state from before the first.
+  - Alerts outside your filter stay silent and are only logged. Needs GQRX's Remote control turned on. The status bar says if GQRX can't be reached.
+- New tests (5).
+
+## v26.12.12b: GQRX no longer crashes when you turn off its Remote control
+
+- **Fixed: GQRX crashed** when you clicked its Remote control button off while the Monitor was running. The bug is in GQRX 2.17: turning off Remote control while a program is connected to it crashes GQRX. The Monitor used to stay connected the whole time, so it was always connected when you clicked.
+- The Monitor now connects to GQRX for each reading (a few milliseconds, 4 times a second by default) and disconnects straight after. Readings, following the scanner and tuning work as before. GQRX scanning still keeps its connection while it scans, because it steps quickly, so turn GQRX scanning off before turning Remote control off.
+- New tests (2).
+
+## v26.12.12a: Weather alerts (SAME) from GQRX
+
+- **New: Settings → Other receivers → Weather alerts (GQRX).** The Monitor decodes NOAA Weather Radio alert headers (SAME) from the audio GQRX sends. The scanner keeps scanning while an SDR listens to the weather channel.
+  - In GQRX, tune your NOAA Weather Radio frequency (162.400–162.550 MHz) in narrow FM, and press **UDP** in the Audio panel. GQRX's Remote control is only needed to show the frequency. A second SDR for GQRX lets it stay on the weather channel.
+  - Each alert shows what it is, where, until when, and who sent it, e.g. *Tornado Warning for Greenville County, SC; Spartanburg County, SC until 13:35 (KGSP/NWS, National Weather Service)*. All 80 or so event codes are listed, and every US county is named (Census FIPS list); "all of South Carolina" means the alert is statewide.
+  - **Your counties:** add them one a line, as a FIPS code (045045) or a name (Greenville SC). Leave the list empty for every county. A statewide alert counts for every county in that state.
+  - **Alert on:** everything except tests (the default), warnings, watches and emergencies, warnings and emergencies only, or everything.
+  - Matching alerts sound and go to the phone like the scanner's own weather alerts (category *Weather alert*). Every alert is logged in Modes → Weather and Tone-Out (*Weather alert (GQRX SAME)*), with the header as received.
+  - **The spoken message is recorded.** It joins the reception history as *NOAA Weather Radio* with the event's name, and is recorded and transcribed like a call. Recording ends at the end-of-message burst (NNNN), or after 3 minutes.
+  - **Reliable decoding:** the header is sent three times. Two copies that match are accepted at once; three that differ are voted character by character; a single copy is accepted after 4 seconds. The same header again within 15 minutes is treated as a rebroadcast, not a new alert.
+- **Needs python3-numpy:** `sudo apt install python3-numpy` (now Recommended by the package). Without it, the settings page says what's missing.
+- New tests (15), including SAME audio built to the FCC's specification, decoded through noise, at a slightly wrong bit rate, and with a damaged copy.
+
+## v26.12.11a: Streaming, FCC License Lookup, and date versions
+
+- **Version numbers are now build dates:** year, month and day (two digits each) and a letter for each build that day, so this first one is **26.12.11a**. They still sort after 1.2.22, so updates and Help → Check for Updates work as before.
+- **New: Streaming** (Tools → Streaming…, or Settings → Streaming) sends what PC audio capture hears (or the SDS200's network audio) to **Broadcastify**, your own **Icecast** server or a **Shoutcast** one, like ProScan's Source Client.
+  - One continuous MP3 stream: silence while the scanner is quiet, so the server never drops the feed. 16 kbps at 22.05 kHz mono to begin with (what Broadcastify asks for), up to 64 kbps and 44.1 kHz.
+  - **The title follows what you hear:** the system, department and channel (your choice of {system} {department} {channel} {frequency} {talkgroup} {unit}), and *Scanning* (or your own text) after 8 s of quiet.
+  - It reconnects by itself (after 5, 10, 20, 40, then every 60 s; a minute at least after a wrong password, so the server isn't hammered). Icecast 2.4 and later get PUT; older servers get SOURCE.
+  - PC audio capture must be on; recording doesn't have to be. Needs ffmpeg.
+- **New: Tools → FCC License Lookup…** shows who is licensed on a frequency near you, from the FCC's own license files, searched on this PC.
+  - **Download and Import** fetches the FCC's weekly Private Land Mobile file (police, fire, EMS, public works, businesses; several hundred MB) and keeps only the states you choose. **Import Again** reads it again for other states without downloading.
+  - Search by frequency (±2.5 kHz) within a distance of the GPS position, the scanner's location, or coordinates you type: call sign, licensee, station (base, repeater, mobile…), service, where, expiry, nearest first. Double-click opens the licence on the FCC's site.
+  - **Look Up in FCC Licenses…** on the reception history's right-click menu.
+- New tests (21).
+
+## v1.2.22: Mass Storage without unplugging
+
+- **New: Modes → Mass Storage Mode…** switches the scanner to Mass Storage over its USB cable, as if you had chosen *Mass Storage* when plugging it in: its SD card appears on this PC as a drive. Choose how long (10 minutes to begin with, up to 2 hours), after which the scanner goes back to Serial Port mode by itself and the Monitor reconnects, even with *Reconnect automatically* off. Or choose *Until the scanner is switched off and on*, then press CONNECT.
+  - It uses the scanner's MSM command, the one ProScan sends (not in Uniden's command list; checked by hand on an SDS100 with firmware 1.26.01). The scanner doesn't answer it.
+  - While the scanner is away the status line counts down (*MASS STORAGE • back in Serial Port mode and reconnecting in 9:41*), and the port disappearing isn't reported as an error. CONNECT reconnects at once (after switching the scanner off and on, say).
+  - Over USB only (not the SDS200's network connection).
+- **SDS-Manager can ask for it:** SDS-Manager 0.1.46's *Switch Scanner to Mass Storage* asks the Monitor to send the command when the Monitor is connected to the scanner (a local connection on this PC, for this user only), so the two don't fight over the serial port.
+- New tests (11).
+
+## v1.2.21: No crash when the phone remote changes after Settings is closed
+
+- **Fixed a crash.** After Settings had been opened on the *Phone remote* page and closed, the next change on the phone remote (a phone connecting, starting or stopping LISTEN) ended the Monitor (*RuntimeError: wrapped C/C++ object of type QLabel has been deleted*). On Ubuntu, KDE then reported it as an unexpected event. The page now stops listening for changes when Settings closes.
+- The same mistake was fixed in two other places before it could bite: the **Storage** page (when a cleanup finished after Settings was closed) and the **Antenna Test** window (when a test snapshot arrived after it was closed).
+- **Errors are logged instead of closing the Monitor.** PyQt ends the whole program on any error in a button or signal handler. Such errors are now written to `~/SDS100Monitor/errors.log` (with the version and the full error), and the Monitor keeps recording and monitoring. If you see the file appear, please send it along.
+- A new test opens and closes these windows on the real Qt and checks that nothing runs into them afterwards.
+
 ## v1.2.20: Network audio from a relay such as MediaMTX
 
 - **Stream takes a full address.** In Settings → PC audio capture, *Stream* used to be only the stream's name on the SDS200: the Monitor always put it after `rtsp://<scanner's address>:554/`, so an address typed there (a MediaMTX relay on port 8554, say) never reached the relay. Now a full `rtsp://` address in *Stream* is used as it is, with any server and port, for example `rtsp://192.168.0.2:8554/sds200`. A plain name (*au:scanner.au*) still goes to the SDS200 as before.

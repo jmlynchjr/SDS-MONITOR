@@ -12,9 +12,11 @@ import csv
 import fcntl
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
+import base64
 import queue
 import re
 import weakref
@@ -23,6 +25,7 @@ import shutil
 import socket
 import statistics
 import struct
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -33,14 +36,14 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from array import array
 from collections import Counter, OrderedDict, defaultdict, deque
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import quote, urlparse, parse_qs
 
-VERSION = "1.2.20"
+VERSION = "26.12.13c"
 
 # Qt 6.10's new PipeWire audio backend can crash the program while it lists audio devices at
 # start (segmentation fault inside PipeWire, seen with Qt 6.10.2 / PipeWire 1.6.2; it also prints
@@ -49,13 +52,14 @@ VERSION = "1.2.20"
 os.environ.setdefault("QT_AUDIO_BACKEND", "pulseaudio")
 import serial
 import serial.tools.list_ports
+from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, pyqtSignal, QSettings, Qt, QRect, QRectF, QPointF, QTimer, QUrl, QEvent, QProcess, QSize, QProcessEnvironment, QMarginsF, QT_VERSION_STR, PYQT_VERSION_STR
 from PyQt6.QtGui import (QPainter, QColor, QPen, QBrush, QFont, QIcon, QDesktopServices,
                          QImage, QPixmap, QPolygonF, QFontMetricsF, QFontDatabase, QRegion, QPainterPath, QLinearGradient, QCursor, QTextCursor, QTextCharFormat, QKeySequence, QTextDocument, QPdfWriter, QPageSize, QPageLayout)
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout,
     QHBoxLayout, QGridLayout, QTableWidget, QTableWidgetItem, QHeaderView,
-    QComboBox, QProgressBar, QSpinBox, QMessageBox, QGroupBox, QScrollArea, QScrollBar,
+    QComboBox, QProgressBar, QRadioButton, QSpinBox, QMessageBox, QGroupBox, QScrollArea, QScrollBar,
     QDockWidget, QSizePolicy, QSplitter, QAbstractItemView, QLineEdit, QDialog,
     QFileDialog, QMenu, QTextEdit, QTabBar, QCheckBox, QToolTip, QSlider,
     QTabWidget, QTreeWidget, QTreeWidgetItem, QListWidget, QListWidgetItem,
@@ -777,6 +781,8 @@ def set_css(widget, css):
 
 def set_text(widget, text):
     """setText() through the theme: rich text is kept so its colours can change."""
+    if is_deleted(widget):                  # v1.2.21: its window was closed meanwhile
+        return
     if isinstance(text, str) and "<" in text and "#" in text and hasattr(widget, "setProperty"):
         widget.setProperty("themeHtml", text)
         widget.setText(thtml(text))
@@ -784,6 +790,184 @@ def set_text(widget, text):
     if hasattr(widget, "property") and widget.property("themeHtml") is not None:
         widget.setProperty("themeHtml", None)
     widget.setText(text)
+
+
+# v1.2.22: Mass Storage without unplugging. MSM,<seconds> isn't in Uniden's command list, but the SDS100
+# (firmware 1.26.01) and SDS200 accept it, as ProScan uses it: the scanner shows its SD card to the PC as a
+# drive, then reboots into Serial Port mode after that many seconds (MSM,0: until it is switched off and on).
+# It doesn't answer the command.
+MSM_REBOOT_SECONDS = 12          # its restart back into Serial Port mode, before trying to connect
+MSM_MAX_MINUTES = 120
+MSM_RETURN_TRIES = 8             # reconnect attempts afterwards, even with automatic reconnect off
+
+
+def msm_command(minutes=None, seconds=None):
+    """MSM for a number of minutes (or seconds); 0 = until the scanner is switched off and on."""
+    seconds = int(minutes) * 60 if seconds is None else int(seconds)
+    return f"MSM,{max(0, min(MSM_MAX_MINUTES * 60, seconds))}"
+
+
+MONITOR_LINK_SERVER = f"sds100-monitor-{os.getuid()}"     # v1.2.22: SDS-Manager asks the Monitor here
+
+
+def link_reply(monitor, line):
+    """One request from SDS-Manager (a JSON line) → the reply line. Only Mass Storage so far:
+    {"action": "mass_storage", "seconds": N} → "ok" (switched, or already in Mass Storage) or "not-connected"
+    (the Monitor isn't connected to the scanner over USB; SDS-Manager then sends MSM itself)."""
+    try:
+        request = json.loads(line)
+    except (ValueError, TypeError):
+        return "ignored"
+    if not isinstance(request, dict) or request.get("action") != "mass_storage":
+        return "ignored"
+    try:
+        seconds = max(0, min(MSM_MAX_MINUTES * 60, int(request.get("seconds", 600))))
+    except (TypeError, ValueError):
+        return "ignored"
+    if monitor.msm_active:
+        return "ok"
+    if not (monitor.connected and monitor.thread and monitor.thread.isRunning()) or monitor.current_link == "lan":
+        return "not-connected"
+    return "ok" if monitor.mass_storage_mode(seconds=seconds, asked_by="SDS-Manager") else "not-connected"
+
+
+def start_link_server(monitor):
+    """Listens for SDS-Manager on this computer, for this user only. The server, or None."""
+    try:
+        from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+    except ImportError:
+        return None
+    server = QLocalServer(monitor)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    if not server.listen(MONITOR_LINK_SERVER):
+        probe = QLocalSocket()
+        probe.connectToServer(MONITOR_LINK_SERVER)
+        if probe.waitForConnected(300):            # another Monitor runs and owns it
+            probe.disconnectFromServer()
+            return None
+        QLocalServer.removeServer(MONITOR_LINK_SERVER)  # left behind by a Monitor that crashed
+        if not server.listen(MONITOR_LINK_SERVER):
+            return None
+    buffers = {}
+
+    def read(socket):
+        data = buffers.get(socket, b"") + bytes(socket.readAll())
+        if len(data) > 4096:
+            socket.abort()
+            return
+        if b"\n" not in data:
+            buffers[socket] = data
+            return
+        line = data.split(b"\n", 1)[0].decode("utf-8", "replace")
+        socket.write((link_reply(monitor, line) + "\n").encode("ascii"))
+        socket.flush()
+
+    def connection():
+        while server.hasPendingConnections():
+            socket = server.nextPendingConnection()
+            buffers[socket] = b""
+            socket.readyRead.connect(lambda s=socket: read(s))
+            socket.disconnected.connect(lambda s=socket: (buffers.pop(s, None), s.deleteLater()))
+    server.newConnection.connect(connection)
+    return server
+
+
+class MassStorageDialog(QDialog):
+    """How long the scanner stays in Mass Storage mode (v1.2.22)."""
+
+    def __init__(self, parent, minutes=10, until_restart=False):
+        super().__init__(parent)
+        self.setWindowTitle("Mass Storage Mode")
+        lay = QVBoxLayout(self)
+        intro = make_label(
+            "The scanner shows its SD card to this PC as a drive, as if you had chosen <b>Mass Storage</b> "
+            "when plugging it in. Scanning stops, and the Monitor disconnects until the scanner is back in "
+            "Serial Port mode.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        self.timed = QRadioButton("For")
+        self.minutes = QSpinBox()
+        self.minutes.setRange(1, MSM_MAX_MINUTES)
+        self.minutes.setValue(max(1, min(MSM_MAX_MINUTES, int(minutes or 10))))
+        self.minutes.setSuffix(" min")
+        row = QHBoxLayout()
+        row.addWidget(self.timed)
+        row.addWidget(self.minutes)
+        row.addWidget(make_label("then back to Serial Port mode, and the Monitor reconnects"))
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.forever = QRadioButton("Until the scanner is switched off and on (then press CONNECT)")
+        lay.addWidget(self.forever)
+        (self.forever if until_restart else self.timed).setChecked(True)
+        self.timed.toggled.connect(self.minutes.setEnabled)
+        self.minutes.setEnabled(not until_restart)
+        note = make_label("Eject the drive (Dolphin: the ⏏ next to it) before the time is up, so nothing "
+                          "being written to the card is cut off.")
+        note.setWordWrap(True)
+        set_css(note, "color:#e6a65a;")
+        lay.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Switch to Mass Storage")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def choice(self):
+        return 0 if self.forever.isChecked() else self.minutes.value()
+
+
+def is_deleted(obj):
+    """True for a Qt object whose C++ side has been deleted (its window was closed)."""
+    try:
+        return sip.isdeleted(obj) is True
+    except TypeError:                       # not a Qt object
+        return False
+
+
+def connect_while_alive(signal, owner, slot):
+    """v1.2.21: connects `slot` to a signal of something that lives as long as the Monitor (the phone
+    remote, storage cleanup, the antenna test) only for as long as `owner`, a window or page, exists.
+    A plain function or lambda stays connected after its window is closed, and calling into the deleted
+    window's widgets ended the program (RuntimeError: wrapped C/C++ object … has been deleted)."""
+    def drop(*_):
+        try:
+            signal.disconnect(call)
+        except (TypeError, RuntimeError):
+            pass
+
+    def call(*args):
+        if is_deleted(owner):
+            drop()
+            return
+        slot(*args)
+    signal.connect(call)
+    owner.destroyed.connect(drop)
+    return call
+
+
+def install_error_log(path=None, version=None):
+    """v1.2.21: PyQt ends the whole program on any error in a button or signal handler. Instead, write it
+    to ~/SDS100Monitor/errors.log (and the terminal) and carry on, so recording and monitoring don't stop."""
+    import traceback
+    log = Path(path) if path else DATA_DIR / "errors.log"
+
+    def hook(kind, value, tb):
+        if issubclass(kind, KeyboardInterrupt):
+            sys.__excepthook__(kind, value, tb)
+            return
+        text = "".join(traceback.format_exception(kind, value, tb))
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            if log.exists() and log.stat().st_size > 1_000_000:
+                log.replace(log.with_name(log.name + ".1"))
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"--- {stamp}  SDS100 Monitor {version or VERSION}\n{text}\n")
+        except OSError:
+            pass
+        sys.stderr.write(f"SDS100 Monitor: an error was logged in {log}\n{text}")
+    sys.excepthook = hook
+    return hook
 
 
 def make_label(*args, **kwargs):
@@ -1073,6 +1257,445 @@ def edit_in_manager(request, parent=None):
     return f"Starting the Manager ({where})…"
 
 
+# ---- FCC License Lookup (26.12.11a) -----------------------------------------------------------------------------
+# Who is licensed on a frequency near you, from the FCC's own public files, searched on this PC. The weekly
+# Private Land Mobile license file (police, fire, EMS, public works, businesses: l_LMpriv.zip, a large download) is
+# read once for the states you choose and kept as a small database; refresh it when you like. Field positions
+# follow the FCC's ULS Public Access Database Definitions (HD, EN, LO and FR records, pipe-separated).
+FCC_URL = "https://data.fcc.gov/download/pub/uls/complete/l_LMpriv.zip"
+FCC_LICENSE_PAGE = "https://wireless2.fcc.gov/UlsApp/UlsSearch/license.jsp?licKey={usi}"
+FCC_TOLERANCE_MHZ = 0.0025          # 2.5 kHz: licences list the channel centre, to 0.1 Hz or 6.25 kHz steps
+FCC_MAX_RESULTS = 400
+FCC_STATE_RE = re.compile(r"^[A-Z]{2}$")
+FCC_CLASSES = {"FB": "base", "FB2": "repeater", "FB4": "community repeater", "FB6": "private carrier base",
+               "FB8": "private carrier base", "FX1": "control station", "FX2": "fixed relay", "MO": "mobile",
+               "MO3": "mobile (repeater talk-in)", "FXO": "operational fixed", "MOI": "itinerant mobile",
+               "FBT": "temporary base", "FX": "fixed", "MR": "mobile relay"}
+
+
+def fcc_dir():
+    return DATA_DIR / "fcc"
+
+
+def fcc_db_path():
+    return fcc_dir() / "fcc_licenses.sqlite"
+
+
+def fcc_states(text):
+    """['SC', 'NC'] from 'sc, NC nc ga'; only two-letter codes, no repeats."""
+    out = []
+    for part in re.split(r"[\s,;]+", str(text or "").upper()):
+        if FCC_STATE_RE.match(part) and part not in out:
+            out.append(part)
+    return out
+
+
+def fcc_degrees(deg, mins, secs, direction):
+    """Decimal degrees from the FCC's degrees/minutes/seconds/direction fields, or None."""
+    try:
+        value = float(deg) + float(mins or 0) / 60 + float(secs or 0) / 3600
+    except (TypeError, ValueError):
+        return None
+    return -value if str(direction).strip().upper() in ("S", "W") else value
+
+
+def distance_km(lat1, lon1, lat2, lon2):
+    r = math.pi / 180
+    a = (math.sin((lat2 - lat1) * r / 2) ** 2
+         + math.cos(lat1 * r) * math.cos(lat2 * r) * math.sin((lon2 - lon1) * r / 2) ** 2)
+    return 12742.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _fcc_member(archive, name):
+    for info in archive.infolist():
+        if info.filename.rsplit("/", 1)[-1].lower() == name.lower():
+            return info
+    raise KeyError(f"{name} isn't in the FCC file")
+
+
+def _fcc_rows(archive, name, stop=None):
+    with archive.open(_fcc_member(archive, name)) as raw:
+        for n, line in enumerate(io.TextIOWrapper(raw, encoding="latin-1", newline="")):
+            if stop is not None and n % 20000 == 0 and stop.is_set():
+                raise InterruptedError("cancelled")
+            fields = line.rstrip("\r\n").split("|")
+            if len(fields) > 5:
+                yield fields
+
+
+def fcc_import(zip_path, states, db_path=None, progress=None, stop=None):
+    """Reads the FCC file for `states` into the lookup database. Returns {'licenses', 'locations', 'frequencies'}."""
+    db_path = Path(db_path or fcc_db_path())
+    states = set(states)
+    say = progress or (lambda text: None)
+    f = lambda row, i: row[i].strip() if len(row) > i else ""          # noqa: E731
+    with zipfile.ZipFile(zip_path) as archive:
+        say("Reading locations…")
+        locations = []
+        usis = set()
+        for row in _fcc_rows(archive, "LO.dat", stop):
+            if f(row, 14) not in states:
+                continue
+            usi = f(row, 1)
+            lat = fcc_degrees(f(row, 19), f(row, 20), f(row, 21), f(row, 22)) if f(row, 19) else None
+            lon = fcc_degrees(f(row, 23), f(row, 24), f(row, 25), f(row, 26)) if f(row, 23) else None
+            locations.append((usi, f(row, 8), lat, lon, f(row, 11), f(row, 12), f(row, 13), f(row, 14),
+                              f(row, 42), f(row, 15)))
+            usis.add(usi)
+        say(f"Reading licenses ({len(usis):,} with a location in {', '.join(sorted(states))})…")
+        licenses = {}
+        for row in _fcc_rows(archive, "HD.dat", stop):
+            usi = f(row, 1)
+            if usi in usis and f(row, 5) == "A":                   # active licences only
+                licenses[usi] = [usi, f(row, 4), f(row, 6), "", f(row, 8)]
+        say(f"Reading licensees ({len(licenses):,} active)…")
+        for row in _fcc_rows(archive, "EN.dat", stop):
+            lic = licenses.get(f(row, 1))
+            if lic is None:
+                continue
+            name = f(row, 7) or " ".join(p for p in (f(row, 8), f(row, 10)) if p)
+            if name and (not lic[3] or f(row, 5) == "L"):           # the licensee's own entry wins
+                lic[3] = name
+        say("Reading frequencies…")
+        frequencies = []
+        for row in _fcc_rows(archive, "FR.dat", stop):
+            usi = f(row, 1)
+            if usi not in licenses:
+                continue
+            try:
+                mhz = float(f(row, 10))
+            except ValueError:
+                continue
+            frequencies.append((usi, f(row, 6), mhz, f(row, 8)))
+    say(f"Saving {len(frequencies):,} frequencies…")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = db_path.with_name(db_path.name + ".new")
+    if tmp.exists():
+        tmp.unlink()
+    con = sqlite3.connect(tmp)
+    try:
+        con.executescript("""
+            CREATE TABLE lic(usi TEXT PRIMARY KEY, call TEXT, service TEXT, name TEXT, expires TEXT);
+            CREATE TABLE loc(usi TEXT, locnum TEXT, lat REAL, lon REAL, address TEXT, city TEXT, county TEXT,
+                             state TEXT, name TEXT, radius TEXT);
+            CREATE TABLE freq(usi TEXT, locnum TEXT, mhz REAL, class TEXT);
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);""")
+        con.executemany("INSERT OR REPLACE INTO lic VALUES (?,?,?,?,?)", licenses.values())
+        con.executemany("INSERT INTO loc VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        [l for l in locations if l[0] in licenses])
+        con.executemany("INSERT INTO freq VALUES (?,?,?,?)", frequencies)
+        con.executescript("CREATE INDEX freq_mhz ON freq(mhz); CREATE INDEX loc_usi ON loc(usi);")
+        counts = {"licenses": len(licenses), "locations": sum(1 for l in locations if l[0] in licenses),
+                  "frequencies": len(frequencies)}
+        con.executemany("INSERT INTO meta VALUES (?,?)", [
+            ("states", ",".join(sorted(states))), ("imported", datetime.now().strftime("%Y-%m-%d %H:%M")),
+            ("file_date", datetime.fromtimestamp(Path(zip_path).stat().st_mtime).strftime("%Y-%m-%d")),
+            ("licenses", str(counts["licenses"])), ("frequencies", str(counts["frequencies"]))])
+        con.commit()
+    finally:
+        con.close()
+    tmp.replace(db_path)
+    return counts
+
+
+def fcc_info(db_path=None):
+    """The lookup database's details ({'states', 'imported', 'licenses', …}), or {} if there isn't one."""
+    db_path = Path(db_path or fcc_db_path())
+    if not db_path.is_file():
+        return {}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            return dict(con.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+
+
+def fcc_search(mhz, lat=None, lon=None, radius_km=None, db_path=None, tolerance=FCC_TOLERANCE_MHZ):
+    """Licences on `mhz` (± tolerance), nearest first: [{call, name, service, mhz, class, km, place, expires, url}].
+    A frequency used at a location without coordinates (mobiles, an area of operation) takes the distance of the
+    licence's nearest location that has them. With a radius, farther ones are left out; unknown distances last."""
+    db_path = Path(db_path or fcc_db_path())
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT f.usi, f.locnum, f.mhz, f.class, l.call, l.service, l.name, l.expires "
+            "FROM freq f JOIN lic l ON l.usi = f.usi WHERE f.mhz BETWEEN ? AND ?",
+            (mhz - tolerance, mhz + tolerance)).fetchall()
+        locs = {}
+        for usi in {r[0] for r in rows}:
+            locs[usi] = con.execute("SELECT locnum, lat, lon, city, county, state, name, address FROM loc "
+                                    "WHERE usi = ?", (usi,)).fetchall()
+    finally:
+        con.close()
+    out, seen = [], set()
+    for usi, locnum, f_mhz, cls, call, service, name, expires in rows:
+        mine = [l for l in locs.get(usi, []) if l[0] == locnum] or locs.get(usi, [])
+        with_coords = [l for l in (mine + locs.get(usi, [])) if l[1] is not None and l[2] is not None]
+        km, where = None, (mine[0] if mine else None)
+        if lat is not None and lon is not None and with_coords:
+            best = min(with_coords, key=lambda l: distance_km(lat, lon, l[1], l[2]))
+            km = distance_km(lat, lon, best[1], best[2])
+            where = best if not (mine and mine[0][1] is not None) else mine[0]
+            if mine and mine[0][1] is not None:
+                km = distance_km(lat, lon, mine[0][1], mine[0][2])
+        if radius_km is not None and km is not None and km > radius_km:
+            continue
+        key = (usi, round(f_mhz, 5), cls, round(km or -1, 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        place = ""
+        if where is not None:
+            place = ", ".join(p for p in (where[6], where[3], where[4] and where[4] + " Co.", where[5]) if p)
+        out.append({"usi": usi, "call": call, "name": name or "(no name)", "service": service, "mhz": f_mhz,
+                    "class": FCC_CLASSES.get(cls, cls), "km": km, "place": place, "expires": expires,
+                    "url": FCC_LICENSE_PAGE.format(usi=usi)})
+    out.sort(key=lambda r: (r["km"] is None, r["km"] or 0, r["call"]))
+    return out[:FCC_MAX_RESULTS]
+
+
+def fcc_download(url, dest, progress=None, stop=None, opener=None):
+    """Downloads the FCC file to dest (through dest.part). progress(done_bytes, total_bytes or 0)."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    request = urllib.request.Request(url, headers={"User-Agent": f"SDS100-Monitor/{VERSION}"})
+    with (opener or urllib.request.urlopen)(request, timeout=60) as response, open(part, "wb") as out:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            if stop is not None and stop.is_set():
+                raise InterruptedError("cancelled")
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    if not zipfile.is_zipfile(part):
+        part.unlink()
+        raise OSError("the download isn't a zip file (the FCC may have moved it)")
+    part.replace(dest)
+    return dest
+
+
+def the_monitor():
+    app = QApplication.instance()
+    for w in (app.topLevelWidgets() if app else []):
+        if type(w).__name__ == "Monitor":
+            return w
+    return None
+
+
+def fcc_lookup(frequency):
+    """History and Close Call right-click: open FCC License Lookup on a frequency."""
+    m = the_monitor()
+    if m is not None:
+        m.open_fcc_lookup(frequency)
+
+
+class FccLookupWindow(QDialog):
+    """Tools → FCC License Lookup…"""
+    progress_text = pyqtSignal(str)
+    finished_job = pyqtSignal(str, bool)
+
+    def __init__(self, monitor):
+        super().__init__(monitor)
+        self.monitor = monitor
+        self.setWindowTitle("FCC License Lookup")
+        self.resize(1000, 620)
+        self.setMinimumSize(720, 460)
+        self.job = None
+        self.stop = threading.Event()
+        lay = QVBoxLayout(self)
+        data = QGroupBox("FCC DATA (PRIVATE LAND MOBILE: POLICE, FIRE, EMS, PUBLIC WORKS, BUSINESS)")
+        dl = QGridLayout(data)
+        self.info = make_label("")
+        self.info.setWordWrap(True)
+        self.states = QLineEdit(str(monitor.settings.value("fcc/states", "")))
+        self.states.setPlaceholderText("States, e.g. SC, NC, GA")
+        self.download = QPushButton("Download and Import…")
+        self.download.clicked.connect(self.start_download)
+        self.reimport = QPushButton("Import Again")
+        self.reimport.setToolTip("Read the file already downloaded again, for other states")
+        self.reimport.clicked.connect(lambda: self.start_job(download=False))
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(self.stop.set)
+        self.cancel.setEnabled(False)
+        self.progress = make_label("")
+        dl.addWidget(self.info, 0, 0, 1, 5)
+        dl.addWidget(make_label("States"), 1, 0)
+        dl.addWidget(self.states, 1, 1)
+        dl.addWidget(self.download, 1, 2)
+        dl.addWidget(self.reimport, 1, 3)
+        dl.addWidget(self.cancel, 1, 4)
+        dl.addWidget(self.progress, 2, 0, 1, 5)
+        dl.setColumnStretch(1, 1)
+        lay.addWidget(data)
+        row = QHBoxLayout()
+        self.freq = QLineEdit()
+        self.freq.setPlaceholderText("Frequency, e.g. 154.4300")
+        self.freq.returnPressed.connect(self.search)
+        self.radius = QSpinBox()
+        self.radius.setRange(1, 500)
+        self.radius.setSuffix(" mi")
+        self.radius.setValue(int_or(monitor.settings.value("fcc/radius_mi", 30), 30))
+        self.lat, self.lon = QLineEdit(), QLineEdit()
+        for w, key, hint in ((self.lat, "fcc/lat", "Latitude"), (self.lon, "fcc/lon", "Longitude")):
+            w.setPlaceholderText(hint)
+            w.setMaximumWidth(110)
+            w.setText(str(monitor.settings.value(key, "")))
+        here = QPushButton("Use GPS / Scanner")
+        here.setToolTip("The GPS position, or the location the scanner last reported")
+        here.clicked.connect(self.use_position)
+        go = QPushButton("Search")
+        go.clicked.connect(self.search)
+        for w in (make_label("Frequency"), self.freq, make_label("within"), self.radius, make_label("of"),
+                  self.lat, self.lon, here, go):
+            row.addWidget(w)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["Distance", "Call sign", "Licensee", "Frequency", "Station",
+                                              "Service", "Where", "Expires"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setMinimumHeight(240)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table.cellDoubleClicked.connect(self.open_license)
+        lay.addWidget(self.table, 1)
+        self.summary = make_label("Double-click a licence to open it on the FCC's site.")
+        lay.addWidget(self.summary)
+        self.results = []
+        self.progress_text.connect(lambda t: set_text(self.progress, t))
+        self.finished_job.connect(self.job_done)
+        self.show_info()
+        if not self.lat.text().strip():
+            self.use_position(quiet=True)
+
+    def show_info(self):
+        info = fcc_info()
+        if info:
+            set_text(self.info, f"Data for {info.get('states', '?').replace(',', ', ')}: "
+                                f"{int_or(info.get('licenses'), 0):,} active licences, "
+                                f"{int_or(info.get('frequencies'), 0):,} frequencies, from the FCC file of "
+                                f"{info.get('file_date', '?')} (imported {info.get('imported', '?')}).")
+        else:
+            set_text(self.info, "No FCC data yet. Enter your state (and any neighbouring ones) and press Download "
+                                "and Import. The FCC's file is large (several hundred MB) and reading it takes a "
+                                "few minutes; only your states are kept.")
+        self.reimport.setEnabled((fcc_dir() / "l_LMpriv.zip").is_file() and self.job is None)
+
+    def use_position(self, quiet=False):
+        gps = getattr(self.monitor, "gps", None)
+        fix = getattr(gps, "last_fix", None) or {}
+        pos = (fix.get("lat"), fix.get("lon")) if fix.get("lat") is not None else getattr(gps, "scanner_location",
+                                                                                           None)
+        if pos and pos[0] is not None:
+            self.lat.setText(f"{float(pos[0]):.5f}")
+            self.lon.setText(f"{float(pos[1]):.5f}")
+        elif not quiet:
+            QMessageBox.information(self, "FCC License Lookup", "No GPS position or scanner location yet. Type the "
+                                    "latitude and longitude (decimal degrees, west negative).")
+
+    def start_download(self):
+        states = fcc_states(self.states.text())
+        if not states:
+            QMessageBox.information(self, "FCC License Lookup", "Enter at least one state, e.g. SC.")
+            return
+        if QMessageBox.question(self, "FCC License Lookup",
+                                f"Download the FCC's Private Land Mobile license file (several hundred MB) and keep "
+                                f"the licences for {', '.join(states)}?") != QMessageBox.StandardButton.Yes:
+            return
+        self.start_job(download=True)
+
+    def start_job(self, download):
+        states = fcc_states(self.states.text())
+        if not states:
+            QMessageBox.information(self, "FCC License Lookup", "Enter at least one state, e.g. SC.")
+            return
+        self.monitor.settings.setValue("fcc/states", ", ".join(states))
+        self.stop = threading.Event()
+        self.cancel.clicked.disconnect()
+        self.cancel.clicked.connect(self.stop.set)
+        for w in (self.download, self.reimport):
+            w.setEnabled(False)
+        self.cancel.setEnabled(True)
+
+        def work():
+            try:
+                zip_path = fcc_dir() / "l_LMpriv.zip"
+                if download:
+                    fcc_download(FCC_URL, zip_path, stop=self.stop, progress=lambda d, t: self.progress_text.emit(
+                        f"Downloading… {d / 1e6:,.0f} MB" + (f" of {t / 1e6:,.0f} MB" if t else "")))
+                counts = fcc_import(zip_path, states, progress=self.progress_text.emit, stop=self.stop)
+                self.finished_job.emit(f"Done: {counts['licenses']:,} licences and {counts['frequencies']:,} "
+                                       f"frequencies for {', '.join(states)}.", True)
+            except InterruptedError:
+                self.finished_job.emit("Cancelled.", False)
+            except (OSError, zipfile.BadZipFile, KeyError, sqlite3.Error, ValueError) as exc:
+                self.finished_job.emit(f"Couldn't finish: {exc}", False)
+        self.job = threading.Thread(target=work, daemon=True, name="fcc")
+        self.job.start()
+
+    def job_done(self, text, ok):
+        self.job = None
+        set_text(self.progress, text)
+        self.download.setEnabled(True)
+        self.cancel.setEnabled(False)
+        self.show_info()
+        if ok and self.freq.text().strip():
+            self.search()
+
+    def set_frequency(self, frequency):
+        mhz = parse_mhz(frequency)
+        if mhz:
+            self.freq.setText(f"{mhz:.4f}")
+            self.search()
+
+    def search(self):
+        mhz = parse_mhz(self.freq.text())
+        if not mhz:
+            set_text(self.summary, "Enter a frequency in MHz.")
+            return
+        if not fcc_info():
+            set_text(self.summary, "Download the FCC data first (above).")
+            return
+        try:
+            lat, lon = float(self.lat.text()), float(self.lon.text())
+            self.monitor.settings.setValue("fcc/lat", f"{lat:.5f}")
+            self.monitor.settings.setValue("fcc/lon", f"{lon:.5f}")
+        except ValueError:
+            lat = lon = None
+        self.monitor.settings.setValue("fcc/radius_mi", self.radius.value())
+        try:
+            self.results = fcc_search(mhz, lat, lon, self.radius.value() * 1.609344 if lat is not None else None)
+        except sqlite3.Error as exc:
+            set_text(self.summary, f"Couldn't search the FCC data: {exc}")
+            return
+        self.table.setRowCount(len(self.results))
+        for r, res in enumerate(self.results):
+            dist = "" if res["km"] is None else f"{res['km'] / 1.609344:.1f} mi"
+            for c, text in enumerate([dist, res["call"], res["name"], f"{res['mhz']:.5f}", res["class"],
+                                      res["service"], res["place"], res["expires"]]):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+        self.table.resizeColumnsToContents()
+        where = (f" within {self.radius.value()} mi" if lat is not None
+                 else " (no location: distances unknown)")
+        set_text(self.summary, f"{len(self.results)} licence(s) on {mhz:.4f} MHz{where}. Double-click one to open "
+                               "it on the FCC's site." if self.results else
+                 f"No active licence on {mhz:.4f} MHz{where} in the FCC data for these states.")
+
+    def open_license(self, row, _col=0):
+        if 0 <= row < len(self.results):
+            open_in_browser(self.results[row]["url"])
+
+
 def add_copy_actions(menu, row):
     for title, idx in (("Copy Channel Name", 5), ("Copy System Name", 3),
                        ("Copy Department", 4), ("Copy Frequency", 6),
@@ -1087,6 +1710,9 @@ def add_copy_actions(menu, row):
         search = rr_frequency_request(dict(zip(HEADERS, row)).get("Frequency"))
         if search:
             menu.addAction("Search Frequency in RadioReference (SDS-Manager)…", lambda: edit_in_manager(search))
+        freq = dict(zip(HEADERS, row)).get("Frequency")
+        if parse_mhz(freq or ""):
+            menu.addAction("Look Up in FCC Licenses…", lambda: fcc_lookup(freq))      # 26.12.11a
 
 
 class HistoryArchiveBrowser(QDialog):
@@ -19555,11 +20181,11 @@ class RemoteStreamListener(RemoteListener):
             self.put(("pcm", out))
 
 
-def remote_mp3_command(rate, bitrate, ffmpeg="ffmpeg"):
+def remote_mp3_command(rate, bitrate, ffmpeg="ffmpeg", out_rate=None):
     """ffmpeg: raw s16le mono at `rate` on stdin → an endless MP3 stream on stdout, flushed as it is made."""
     return [ffmpeg, "-hide_banner", "-loglevel", "error",
             "-f", "s16le", "-ar", str(int(rate)), "-ac", "1", "-i", "pipe:0",
-            "-c:a", "libmp3lame", "-b:a", bitrate, "-ar", str(REMOTE_STREAM_MP3_RATE), "-ac", "1",
+            "-c:a", "libmp3lame", "-b:a", bitrate, "-ar", str(int(out_rate or REMOTE_STREAM_MP3_RATE)), "-ac", "1",
             "-write_xing", "0", "-id3v2_version", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1"]
 
 
@@ -19671,6 +20297,362 @@ def remote_state(monitor, server):
                   "streaming": bool(audio is not None and audio.streaming),
                   "listeners": len(server.listeners)},
     }
+
+
+# ---- Streaming to Broadcastify, Icecast or Shoutcast (26.12.11a) ---------------------------------------------
+# What PC audio capture hears (or the SDS200's network audio) goes out as a continuous MP3 stream, like ProScan's
+# Source Client: silence while the scanner is quiet, so the server never drops the feed. The channel being
+# heard is sent as the stream's title ("now playing"), the way Broadcastify and Icecast show it.
+FEED_SERVERS = [("icecast", "Icecast 2 (Broadcastify, most servers)"), ("shoutcast1", "Shoutcast 1 (legacy)")]
+FEED_BITRATES = ["16", "24", "32", "48", "64"]
+FEED_SAMPLE_RATES = ["22050", "16000", "32000", "44100"]       # Broadcastify asks for 16 kbps, 22050 Hz mono
+FEED_INPUT_RATE = 16000                                         # scanner audio: nothing above 8 kHz
+FEED_RETRY = (5, 10, 20, 40, 60)                                # seconds between reconnect attempts
+FEED_IDLE_AFTER = 8                                             # seconds of quiet before the idle title
+FEED_TAG_FIELDS = ("system", "department", "channel", "frequency", "talkgroup", "unit")
+
+
+def feed_config(get):
+    """The streaming settings, checked. `get(key, default)` reads one setting."""
+    def text(key, default=""):
+        return str(get(key, default) or "").strip()
+    server = text("feed/server", "icecast")
+    mount = text("feed/mount", "/") or "/"
+    return {
+        "enabled": text("feed/enabled", "false").lower() == "true",
+        "server": server if server in dict(FEED_SERVERS) else "icecast",
+        "host": text("feed/host"),
+        "port": max(1, min(65535, int_or(get("feed/port", 8000), 8000))),
+        "mount": mount if mount.startswith("/") else "/" + mount,
+        "user": text("feed/user", "source") or "source",
+        "password": str(get("feed/password", "") or ""),
+        "bitrate": text("feed/bitrate", "16") if text("feed/bitrate", "16") in FEED_BITRATES else "16",
+        "samplerate": (text("feed/samplerate", "22050") if text("feed/samplerate", "22050") in FEED_SAMPLE_RATES
+                       else "22050"),
+        "name": text("feed/name", "SDS100 Monitor"),
+        "description": text("feed/description"),
+        "genre": text("feed/genre", "Scanner"),
+        "public": text("feed/public", "false").lower() == "true",
+        "tags": text("feed/tags", "true").lower() == "true",
+        "tag_format": text("feed/tag_format", "{system} - {department} - {channel}"),
+        "idle_text": text("feed/idle_text", "Scanning"),
+    }
+
+
+def feed_problem(cfg):
+    """Why the settings can't stream yet, or ''."""
+    if not cfg["host"]:
+        return "Enter the server's address."
+    if not cfg["password"]:
+        return "Enter the source password."
+    if re.search(r"[\s\r\n]", cfg["host"] + cfg["mount"]):
+        return "The server address and mount can't contain spaces."
+    return ""
+
+
+def feed_tag_text(info, fmt):
+    """The title for what is being heard: {system} {department} {channel} {frequency} {talkgroup} {unit}."""
+    info = info or {}
+    values = {k: (str(info.get(k.title(), info.get(k, "")) or "").strip()) for k in FEED_TAG_FIELDS}
+    values = {k: ("" if v in ("—", "-") else v) for k, v in values.items()}
+    try:
+        text = fmt.format(**values)
+    except (KeyError, IndexError, ValueError):
+        text = " - ".join(v for v in (values["system"], values["department"], values["channel"]) if v)
+    text = re.sub(r"(\s*[-|•/]\s*){2,}", " - ", text)          # separators left by empty fields
+    text = re.sub(r"^\s*[-|•/]\s*|\s*[-|•/]\s*$", "", text)
+    return re.sub(r"[\x00-\x1f]", " ", text).strip()[:200]
+
+
+def _feed_header(text):
+    return re.sub(r"[\r\n]", " ", str(text))[:200]
+
+
+def feed_source_request(cfg, method="PUT"):
+    """The request that starts sending to an Icecast server (PUT, Icecast 2.4 and later; SOURCE, older)."""
+    auth = base64.b64encode(f"{cfg['user']}:{cfg['password']}".encode("utf-8")).decode("ascii")
+    lines = [f"{method} {quote(cfg['mount'], safe='/')} HTTP/1.{1 if method == 'PUT' else 0}",
+             f"Host: {cfg['host']}:{cfg['port']}",
+             f"Authorization: Basic {auth}",
+             f"User-Agent: SDS100-Monitor/{VERSION}",
+             "Content-Type: audio/mpeg",
+             f"Ice-Name: {_feed_header(cfg['name'])}",
+             f"Ice-Description: {_feed_header(cfg['description'])}",
+             f"Ice-Genre: {_feed_header(cfg['genre'])}",
+             f"Ice-Public: {1 if cfg['public'] else 0}",
+             f"Ice-Audio-Info: ice-samplerate={cfg['samplerate']};ice-bitrate={cfg['bitrate']};ice-channels=1"]
+    if method == "PUT":
+        lines.append("Expect: 100-continue")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+
+def feed_shoutcast_headers(cfg):
+    return ("\r\n".join([
+        "content-type:audio/mpeg",
+        f"icy-name:{_feed_header(cfg['name'])}",
+        f"icy-genre:{_feed_header(cfg['genre'])}",
+        f"icy-pub:{1 if cfg['public'] else 0}",
+        f"icy-br:{cfg['bitrate']}",
+        f"icy-description:{_feed_header(cfg['description'])}",
+    ]) + "\r\n\r\n").encode("utf-8")
+
+
+def feed_reply(head):
+    """(ok, message) from the server's first reply to a source request."""
+    first = head.split(b"\r\n", 1)[0].decode("latin-1", "replace").strip()
+    if first.upper().startswith("OK2"):
+        return True, "connected"
+    m = re.match(r"(?:HTTP|ICE)/\d(?:\.\d)?\s+(\d{3})\s*(.*)", first, re.I)
+    if not m:
+        if first.lower().startswith("invalid password"):
+            return False, "wrong password"
+        return False, f"unexpected reply: {first[:80] or 'nothing'}"
+    code, why = int(m.group(1)), m.group(2).strip()
+    if code in (100, 200):
+        return True, "connected"
+    return False, {401: "wrong user name or password", 403: "refused (is the mount already in use?)",
+                   404: "no such mount", 405: "this server doesn't take PUT"}.get(code, f"{code} {why}".strip())
+
+
+def feed_metadata_request(cfg, title):
+    """(path, headers) for setting the stream's title."""
+    song = quote(title, safe="")
+    if cfg["server"] == "shoutcast1":
+        return (f"/admin.cgi?pass={quote(cfg['password'], safe='')}&mode=updinfo&song={song}",
+                {"User-Agent": "Mozilla/5.0 (SDS100 Monitor)"})
+    auth = base64.b64encode(f"{cfg['user']}:{cfg['password']}".encode("utf-8")).decode("ascii")
+    return (f"/admin/metadata?mount={quote(cfg['mount'], safe='/')}&mode=updinfo&song={song}&charset=UTF-8",
+            {"Authorization": f"Basic {auth}", "User-Agent": f"SDS100-Monitor/{VERSION}"})
+
+
+class FeedStreamer(QObject):
+    """Settings → Streaming: keeps one MP3 stream going to the server, reconnecting when it drops."""
+    status_changed = pyqtSignal(str)
+
+    def __init__(self, monitor, connect=None):
+        super().__init__(monitor)
+        self.monitor = monitor
+        self.connect = connect or (lambda host, port: socket.create_connection((host, port), timeout=15))
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.listener = None
+        self.status = "Off."
+        self.connected = False
+        self.cfg = None
+        self.title = ""
+        self.title_sent = None
+        self.title_lock = threading.Lock()
+        self.idle_timer = QTimer(self)
+        self.idle_timer.setSingleShot(True)
+        self.idle_timer.timeout.connect(self.went_idle)
+
+    # -- control (main thread) ---------------------------------------------------------------------------
+    def config(self):
+        return feed_config(lambda k, d=None: self.monitor.settings.value(k, d))
+
+    def start(self):
+        self.stop()
+        cfg = self.config()
+        self.cfg = cfg
+        if not cfg["enabled"]:
+            self.set_status("Off.")
+            return False
+        problem = feed_problem(cfg)
+        if problem:
+            self.set_status("Not streaming: " + problem)
+            return False
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.set_status("Not streaming: ffmpeg isn't installed (sudo apt install ffmpeg).")
+            return False
+        self.stop_event = threading.Event()
+        self.listener = RemoteStreamListener(FEED_INPUT_RATE)
+        self.title = cfg["idle_text"]
+        self.title_sent = None
+        self.thread = threading.Thread(target=self.run, args=(cfg, ffmpeg, self.stop_event, self.listener),
+                                       daemon=True, name="feed")
+        self.thread.start()
+        return True
+
+    def stop(self):
+        self.stop_event.set()
+        if self.listener is not None:
+            self.listener.put(None)
+        if self.thread is not None:
+            self.thread.join(timeout=4)
+        self.thread = None
+        self.listener = None
+        self.connected = False
+
+    def audio_tap(self, capture, data):
+        listener = self.listener
+        if listener is not None:
+            listener.feed(capture.fmt_name, capture.rate, capture.channels, data)
+
+    def reception(self, info):
+        """A reception started (info) or ended (None): the stream's title follows."""
+        cfg = self.cfg
+        if not cfg or not cfg.get("tags") or self.thread is None:
+            return
+        if info is None:
+            self.idle_timer.start(FEED_IDLE_AFTER * 1000)
+            return
+        self.idle_timer.stop()
+        text = feed_tag_text(info, cfg["tag_format"])
+        if text:
+            with self.title_lock:
+                self.title = text
+
+    def went_idle(self):
+        if self.cfg and self.cfg.get("idle_text"):
+            with self.title_lock:
+                self.title = self.cfg["idle_text"]
+
+    def set_status(self, text):
+        self.status = text
+        self.status_changed.emit(text)
+
+    # -- the stream (its own thread) -------------------------------------------------------------------------
+    def run(self, cfg, ffmpeg, stop, listener):
+        attempt = 0
+        while not stop.is_set():
+            why = self.stream_once(cfg, ffmpeg, stop, listener)
+            self.connected = False
+            if stop.is_set():
+                break
+            delay = FEED_RETRY[min(attempt, len(FEED_RETRY) - 1)]
+            if "password" in why or "refused" in why:
+                delay = max(delay, 60)              # don't hammer a server that said no
+            attempt += 1
+            self.set_status(f"Disconnected ({why}); trying again in {delay} s.")
+            stop.wait(delay)
+        self.set_status("Off.")
+
+    def open_source(self, cfg, stop):
+        """A socket ready for MP3 data, or raises OSError with the reason."""
+        if cfg["server"] == "shoutcast1":
+            sock = self.connect(cfg["host"], cfg["port"] + 1)
+            sock.sendall(cfg["password"].encode("utf-8") + b"\r\n")
+            ok, why = feed_reply(self.read_head(sock))
+            if not ok:
+                sock.close()
+                raise OSError(why)
+            sock.sendall(feed_shoutcast_headers(cfg))
+            return sock
+        for method in ("PUT", "SOURCE"):
+            sock = self.connect(cfg["host"], cfg["port"])
+            sock.sendall(feed_source_request(cfg, method))
+            ok, why = feed_reply(self.read_head(sock))
+            if ok:
+                return sock
+            sock.close()
+            if "doesn't take PUT" not in why and not why.startswith(("400", "unexpected")):
+                raise OSError(why)
+        raise OSError(why)
+
+    @staticmethod
+    def read_head(sock):
+        data = b""
+        while b"\r\n" not in data and len(data) < 4096:
+            chunk = sock.recv(1024)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def stream_once(self, cfg, ffmpeg, stop, listener):
+        """One connection, until it drops or we stop. Returns why it ended."""
+        self.set_status(f"Connecting to {cfg['host']}:{cfg['port']}{cfg['mount']}…")
+        try:
+            sock = self.open_source(cfg, stop)
+        except OSError as exc:
+            return str(exc) or exc.__class__.__name__
+        sock.settimeout(20)
+        try:
+            proc = subprocess.Popen(remote_mp3_command(FEED_INPUT_RATE, cfg["bitrate"] + "k", ffmpeg,
+                                                       out_rate=int(cfg["samplerate"])),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    bufsize=0)
+        except OSError as exc:
+            sock.close()
+            stop.set()
+            self.set_status(f"Not streaming: couldn't start ffmpeg ({exc}).")
+            return "ffmpeg"
+        ended = threading.Event()
+        while True:                                  # whatever piled up before we connected is old
+            try:
+                if listener.chunks.get_nowait() is None:
+                    return "stopped"
+            except queue.Empty:
+                break
+
+        def feed():
+            try:
+                remote_pace(listener, proc.stdin.write, FEED_INPUT_RATE, ended)
+            except (OSError, ValueError):
+                pass
+            finally:
+                ended.set()
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        threading.Thread(target=feed, daemon=True).start()
+        self.connected = True
+        self.set_status(f"Streaming to {cfg['host']}:{cfg['port']}{cfg['mount']} "
+                        f"({cfg['bitrate']} kbps, {int(cfg['samplerate']) / 1000:g} kHz mono).")
+        why = "the server closed the connection"
+        try:
+            while not stop.is_set() and not ended.is_set():
+                data = proc.stdout.read(4096)
+                if not data:
+                    why = "the encoder stopped"
+                    break
+                sock.sendall(data)
+                self.send_title(cfg)
+        except OSError as exc:
+            why = str(exc) or "connection lost"
+        finally:
+            ended.set()
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            for pipe in (proc.stdout, proc.stdin):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return "stopped" if stop.is_set() else why
+
+    def send_title(self, cfg):
+        """Sends the title when it changed (on the stream's thread, between pieces of audio)."""
+        if not cfg["tags"]:
+            return
+        with self.title_lock:
+            title = self.title
+        if not title or title == self.title_sent:
+            return
+        self.title_sent = title
+        path, headers = feed_metadata_request(cfg, title)
+        try:
+            sock = self.connect(cfg["host"], cfg["port"])
+            request = [f"GET {path} HTTP/1.0", f"Host: {cfg['host']}:{cfg['port']}"]
+            request += [f"{k}: {v}" for k, v in headers.items()]
+            sock.sendall(("\r\n".join(request) + "\r\n\r\n").encode("utf-8"))
+            sock.settimeout(5)
+            try:
+                sock.recv(512)
+            except OSError:
+                pass
+            sock.close()
+        except OSError:
+            pass                                     # a missed title doesn't stop the audio
 
 
 class RemoteServer(QObject):
@@ -22146,7 +23128,7 @@ class AntennaTestWindow(QWidget):
         self.tester.changed.connect(self.update_run)
         self.tester.result_done.connect(self.result_done)
         self.tester.finished.connect(self.run_finished)
-        self.tester.snapshot_done.connect(lambda _s: self.load_sessions())
+        connect_while_alive(self.tester.snapshot_done, self, lambda _s: self.load_sessions())
         self.tester.message.connect(self.say)
         self.fill_refs()
         self.load_sessions()
@@ -24250,6 +25232,24 @@ MODE_ALERT_DIR = DATA_DIR / "mode_alerts"
 MODE_ALERT_HEADERS = ["Time", "Kind", "Channel", "Frequency", "Details", "Screen text"]
 TONE_OUT_COOLDOWN_S = 60
 WX_ALERT_COOLDOWN_S = 600
+
+
+def log_mode_alert(monitor, row):
+    """26.12.12a: a weather or Tone-Out alert into the day's alert log (Modes → Weather and Tone-Out shows it)."""
+    try:
+        MODE_ALERT_DIR.mkdir(parents=True, exist_ok=True)
+        path = MODE_ALERT_DIR / f"mode_alerts_{row[0][:10]}.csv"
+        fresh = not path.exists() or path.stat().st_size == 0
+        with path.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if fresh:
+                writer.writerow(MODE_ALERT_HEADERS)
+            writer.writerow(row)
+    except OSError as exc:
+        mode_alert_problem(row[0], row[1], f"not saved in the alert log: {exc}")
+    window = getattr(monitor, "modes_window", None)
+    if window is not None and not is_deleted(window) and hasattr(window, "add_log_row"):
+        window.add_log_row(row)
 
 
 def mode_alert_problem(when, kind, text):
@@ -27188,7 +28188,7 @@ class StorageWindow(QWidget):
         outer.addWidget(scroll_page(page))
         self.plan = []
         self.measured.connect(self.show_measured)
-        monitor.storage.finished.connect(lambda _r: self.refresh())
+        connect_while_alive(monitor.storage.finished, self, lambda _r: self.refresh())
         self.refresh()
 
     def form_rules(self):
@@ -32049,6 +33049,740 @@ class SquelchTracker:
         return [cur]
 
 
+# ---- Weather alerts (SAME) from GQRX's audio (26.12.12a) -------------------------------------------------------
+# NOAA Weather Radio (and EAS) alerts start with a SAME header: a burst of AFSK data (mark 2083.3 Hz = 1, space
+# 1562.5 Hz = 0, 520.83 bits a second, bytes sent least significant bit first) after a preamble of 16 bytes of
+# 0xAB, sent three times about a second apart; then the 1050 Hz attention tone, the spoken message, and three
+# end-of-message bursts (NNNN). See 47 CFR 11.31. The header:
+#   ZCZC-ORG-EEE-PSSCCC-PSSCCC+TTTT-JJJHHMM-LLLLLLLL-
+# ORG who sent it, EEE the event, PSSCCC places (P part of the county, SS state, CCC county; 000 = the whole
+# state), TTTT how long it lasts (hhmm), JJJHHMM when it was issued (day of the year, UTC), LLLLLLLL the sender.
+SAME_MARK, SAME_SPACE, SAME_BAUD = 6250.0 / 3, 1562.5, 1562.5 / 3
+SAME_RATE = 12000                    # GQRX's 48 kHz audio, taken down to 12 kHz for decoding
+SAME_MAX_TEXT = 268                  # the longest a header can be
+SAME_VOTE_WAIT = 4.0                 # seconds after the last copy before going with fewer than three
+SAME_REPEAT_QUIET = 15 * 60          # the same header again within this long is a rebroadcast, not news
+SAME_MESSAGE_LONGEST = 180           # seconds recorded when no end-of-message comes
+SAME_ORIGINATORS = {"WXR": "National Weather Service", "EAS": "EAS participant", "CIV": "Civil authorities",
+                    "PEP": "Primary Entry Point (national)"}
+SAME_EVENTS = {
+    "ADR": "Administrative Message", "AVA": "Avalanche Watch", "AVW": "Avalanche Warning",
+    "BHW": "Biological Hazard Warning", "BLU": "Blue Alert", "BZW": "Blizzard Warning",
+    "CAE": "Child Abduction Emergency", "CDW": "Civil Danger Warning", "CEM": "Civil Emergency Message",
+    "CFA": "Coastal Flood Watch", "CFW": "Coastal Flood Warning", "CHW": "Chemical Hazard Warning",
+    "CWW": "Contaminated Water Warning", "DBA": "Dam Watch", "DBW": "Dam Break Warning",
+    "DEW": "Contagious Disease Warning", "DMO": "Practice/Demo Warning", "DSW": "Dust Storm Warning",
+    "EAN": "Emergency Action Notification", "EAT": "Emergency Action Termination", "EQW": "Earthquake Warning",
+    "EVA": "Evacuation Watch", "EVI": "Evacuation Immediate", "EWW": "Extreme Wind Warning",
+    "FCW": "Food Contamination Warning", "FFA": "Flash Flood Watch", "FFS": "Flash Flood Statement",
+    "FFW": "Flash Flood Warning", "FLA": "Flood Watch", "FLS": "Flood Statement", "FLW": "Flood Warning",
+    "FRW": "Fire Warning", "FSW": "Flash Freeze Warning", "FZW": "Freeze Warning", "HLS": "Hurricane Statement",
+    "HMW": "Hazardous Materials Warning", "HUA": "Hurricane Watch", "HUW": "Hurricane Warning",
+    "HWA": "High Wind Watch", "HWW": "High Wind Warning", "IBW": "Iceberg Warning",
+    "IFW": "Industrial Fire Warning", "LAE": "Local Area Emergency", "LEW": "Law Enforcement Warning",
+    "LSW": "Land Slide Warning", "MEP": "Missing and Endangered Persons", "NAT": "National Audible Test",
+    "NIC": "National Information Center", "NMN": "Network Message Notification", "NPT": "National Periodic Test",
+    "NST": "National Silent Test", "NUW": "Nuclear Power Plant Warning", "POS": "Power Outage Statement",
+    "RHW": "Radiological Hazard Warning", "RMT": "Required Monthly Test", "RWT": "Required Weekly Test",
+    "SMW": "Special Marine Warning", "SPS": "Special Weather Statement", "SPW": "Shelter in Place Warning",
+    "SQW": "Snow Squall Warning", "SSA": "Storm Surge Watch", "SSW": "Storm Surge Warning",
+    "SVA": "Severe Thunderstorm Watch", "SVR": "Severe Thunderstorm Warning", "SVS": "Severe Weather Statement",
+    "TOA": "Tornado Watch", "TOE": "911 Telephone Outage Emergency", "TOR": "Tornado Warning",
+    "TRA": "Tropical Storm Watch", "TRW": "Tropical Storm Warning", "TSA": "Tsunami Watch",
+    "TSW": "Tsunami Warning", "VOW": "Volcano Warning", "WFA": "Wildfire Watch", "WFW": "Wildfire Warning",
+    "WSA": "Winter Storm Watch", "WSW": "Winter Storm Warning"}
+SAME_TESTS = {"RWT", "RMT", "DMO", "NPT", "NST", "NAT", "ADR", "NMN", "NIC"}
+SAME_EVENT_CHOICES = [("no_tests", "Everything except tests (weekly and monthly tests, demos)"),
+                      ("warnings_watches", "Warnings, watches and emergencies"),
+                      ("warnings", "Warnings and emergencies only"),
+                      ("all", "Everything, tests too")]
+SAME_PARTS = {"0": "", "1": "NW", "2": "N", "3": "NE", "4": "W", "5": "central", "6": "E", "7": "SW", "8": "S",
+              "9": "SE"}
+SAME_HEADER_RE = re.compile(r"ZCZC-([A-Z]{3})-([A-Z]{3})-((?:\d{6}-?){1,31})\+(\d{4})-(\d{7})-([^-]{1,8})-?")
+_same_counties = None
+
+
+def same_counties():
+    """{'45045': ('Greenville County', 'SC'), '45000': ('South Carolina', 'SC'), …} from same_counties.csv."""
+    global _same_counties
+    if _same_counties is None:
+        table = {}
+        try:
+            with (Path(__file__).resolve().parent / "same_counties.csv").open(encoding="utf-8") as f:
+                for row in csv.reader(f):
+                    if len(row) == 3 and row[0].isdigit():
+                        table[row[0]] = (row[1], row[2])
+        except OSError:
+            pass
+        _same_counties = table
+    return _same_counties
+
+
+def same_place(code):
+    """'PSSCCC' → 'Greenville County, SC' (with the part of the county), or the code itself."""
+    code = str(code)
+    found = same_counties().get(code[-5:])
+    part = SAME_PARTS.get(code[:1], "") if len(code) == 6 else ""
+    if found is None:
+        return f"FIPS {code}"
+    name, state = found
+    if code[-3:] == "000":
+        return f"all of {name}"
+    return f"{part + ' ' if part else ''}{name}, {state}"
+
+
+def same_issued(jjjhhmm, now=None):
+    """JJJHHMM (day of the year, UTC) → an aware UTC datetime, in the year that puts it nearest to now."""
+    now = now or datetime.now(timezone.utc)
+    day, hh, mm = int(jjjhhmm[:3]), int(jjjhhmm[3:5]), int(jjjhhmm[5:7])
+    best = None
+    for year in (now.year - 1, now.year, now.year + 1):
+        try:
+            t = datetime(year, 1, 1, hh, mm, tzinfo=timezone.utc) + timedelta(days=day - 1)
+        except ValueError:
+            continue
+        if best is None or abs((t - now).total_seconds()) < abs((best - now).total_seconds()):
+            best = t
+    return best
+
+
+def same_parse(text, now=None):
+    """A SAME header → {raw, org, event, event_name, places, place_names, duration, issued, expires, sender}, or
+    None when it isn't one."""
+    m = SAME_HEADER_RE.search(text or "")
+    if not m:
+        return None
+    org, event, places, purge, issued, sender = m.groups()
+    places = [p for p in places.split("-") if len(p) == 6]
+    if not places or not (0 < int(issued[:3]) <= 366 and int(issued[3:5]) < 24 and int(issued[5:7]) < 60):
+        return None
+    hours, minutes = int(purge[:2]), int(purge[2:])
+    when = same_issued(issued, now)
+    return {"raw": m.group(0).rstrip("-") + "-", "org": org, "org_name": SAME_ORIGINATORS.get(org, org),
+            "event": event, "event_name": SAME_EVENTS.get(event, f"Event {event}"), "places": places,
+            "place_names": [same_place(p) for p in places], "duration": timedelta(hours=hours, minutes=minutes),
+            "issued": when, "expires": when + timedelta(hours=hours, minutes=minutes), "sender": sender.strip()}
+
+
+def same_vote(copies):
+    """The header from up to three copies: two the same win; otherwise character by character among copies of
+    the same length; otherwise the first that reads as a header."""
+    for i, a in enumerate(copies):
+        if any(a == b for b in copies[i + 1:]):
+            return a
+    for length in sorted({len(c) for c in copies}, key=lambda n: -sum(len(c) == n for c in copies)):
+        same = [c for c in copies if len(c) == length]
+        if len(same) >= 3:
+            voted = "".join(Counter(chars).most_common(1)[0][0] for chars in zip(*same))
+            if same_parse(voted):
+                return voted
+    return next((c for c in copies if same_parse(c)), None)
+
+
+def same_county_filter(lines):
+    """Settings lines → a set of 5-digit FIPS codes: '045045', '45045' or 'Greenville SC' / 'Greenville County, SC'."""
+    wanted = set()
+    names = {}
+    for code, (name, state) in same_counties().items():
+        key = re.sub(r"[^a-z]", "", name.lower().replace("county", "").replace("parish", "")) + state.lower()
+        names.setdefault(key, code)
+    for line in str(lines or "").replace(";", "\n").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        digits = re.fullmatch(r"\d{5,6}", line)
+        if digits:
+            wanted.add(line[-5:])
+            continue
+        m = re.match(r"(.+?)[,\s]+([A-Za-z]{2})$", line)
+        if m:
+            key = re.sub(r"[^a-z]", "", m.group(1).lower().replace("county", "").replace("parish", "")) \
+                + m.group(2).lower()
+            if key in names:
+                wanted.add(names[key])
+    return wanted
+
+
+def same_wanted(header, counties, events):
+    """Does this alert sound for these counties (a set of FIPS codes; empty = every county) and events choice?"""
+    e = header["event"]
+    if events == "no_tests" and e in SAME_TESTS:
+        return False
+    if events in ("warnings", "warnings_watches") and e in SAME_TESTS:
+        return False
+    if events == "warnings" and not (e.endswith("W") or e.endswith("E") or e in ("TOR", "SVR", "EVI", "CAE", "EAN")):
+        return False
+    if events == "warnings_watches" and not (e.endswith(("W", "E", "A")) or e in ("TOR", "SVR", "EVI", "CAE", "EAN")):
+        return False
+    if not counties:
+        return True
+    for p in header["places"]:
+        code = p[-5:]
+        if code in counties or (code[-3:] == "000" and any(c[:2] == code[:2] for c in counties)):
+            return True
+    return False
+
+
+class SameDecoder:
+    """Finds SAME headers and end-of-message bursts in 16-bit mono audio (GQRX: 48 kHz). feed() takes raw bytes as
+    they arrive; on_event(kind, value, when) is called with ('header', header dict, time) and ('eom', None, time).
+    Needs numpy."""
+
+    def __init__(self, rate=48000, on_event=None, clock=None):
+        import numpy as np
+        self.np = np
+        self.rate = int(rate)
+        self.decim = max(1, self.rate // SAME_RATE)
+        self.fs = self.rate / self.decim
+        self.spb = self.fs / SAME_BAUD                     # samples a bit (23.04 at 12 kHz)
+        self.win = int(round(self.spb))
+        self.on_event = on_event or (lambda kind, value, when: None)
+        self.clock = clock or datetime.now
+        self.n = 0                                         # samples so far, at the decoding rate
+        self.left = np.zeros(0, dtype=np.float64)          # input not yet a whole decimation step
+        self.carry_m = np.zeros(self.win - 1, dtype=np.complex128)
+        self.carry_s = np.zeros(self.win - 1, dtype=np.complex128)
+        self.carry_p = np.zeros(self.win - 1, dtype=np.float64)
+        self.phase, self.last_d = 0.0, 0.0
+        self.shift, self.synced, self.nbits, self.text = 0, False, 0, ""
+        self.weak = 0
+        self.copies, self.first_copy, self.last_copy = [], None, None
+        self.recent = {}                                   # header raw → when it was last accepted
+        self.last_eom = None
+        self.headers = 0
+
+    # -- the signal --------------------------------------------------------------------------------------------
+    def feed(self, data):
+        np = self.np
+        x = np.frombuffer(data[:len(data) // 2 * 2], dtype="<i2").astype(np.float64)
+        if len(self.left):
+            x = np.concatenate([self.left, x])
+        whole = len(x) // self.decim * self.decim
+        self.left = x[whole:]
+        if not whole:
+            self.tick()
+            return
+        y = x[:whole].reshape(-1, self.decim).mean(axis=1)         # 48 → 12 kHz (box filter)
+        t = (self.n + np.arange(len(y))) / self.fs
+        self.n += len(y)
+        mm = y * np.exp(-2j * np.pi * SAME_MARK * t)
+        ss = y * np.exp(-2j * np.pi * SAME_SPACE * t)
+        pp = y * y
+        ext_m = np.concatenate([self.carry_m, mm])
+        ext_s = np.concatenate([self.carry_s, ss])
+        ext_p = np.concatenate([self.carry_p, pp])
+        self.carry_m, self.carry_s, self.carry_p = ext_m[-(self.win - 1):], ext_s[-(self.win - 1):], ext_p[-(self.win - 1):]
+        k = np.ones(self.win)
+        sm = np.abs(np.convolve(ext_m, k, "valid"))                 # one bit's worth of each tone
+        sp = np.abs(np.convolve(ext_s, k, "valid"))
+        power = np.convolve(ext_p, k, "valid") * self.win
+        d = sm - sp
+        # Tone power against all power in the window: 1 for a clean burst. A pure tone of amplitude A gives
+        # |sum| = A·w/2 and power = A²·w²/2, so 2·(sm + sp)² / power = 1; noise and voice give much less.
+        tone = 2.0 * (sm + sp) ** 2 / np.maximum(power, 1e-9)
+        self.bits(d.tolist(), tone.tolist())
+        self.tick()
+
+    def bits(self, ds, tones):
+        step = 1.0 / self.spb
+        phase, last = self.phase, self.last_d
+        for d, q in zip(ds, tones):
+            if (d > 0) != (last > 0):                              # a transition: half a bit from sampling
+                phase += (0.5 - phase) * 0.25
+            last = d
+            phase += step
+            if phase >= 1.0:
+                phase -= 1.0
+                self.bit(1 if d > 0 else 0, q)
+        self.phase, self.last_d = phase, last
+
+    def bit(self, b, quality):
+        self.shift = ((self.shift >> 1) | (b << 7)) & 0xFF
+        if not self.synced:
+            if self.shift == 0xAB and quality > 0.35:
+                self.synced, self.nbits, self.text, self.weak = True, 0, "", 0
+            return
+        self.weak = self.weak + 1 if quality < 0.2 else 0
+        self.nbits += 1
+        if self.weak > 16:                                         # the burst has ended
+            self.end_text()
+            return
+        if self.nbits < 8:
+            return
+        self.nbits = 0
+        byte = self.shift
+        if byte == 0xAB and not self.text:
+            return
+        if 32 <= byte < 127:
+            self.text += chr(byte)
+            if len(self.text) >= SAME_MAX_TEXT:
+                self.end_text()
+        else:
+            self.end_text()
+
+    def end_text(self):
+        text, self.text, self.synced = self.text, "", False
+        if text:
+            self.got_text(text, self.clock())
+
+    # -- what it says ------------------------------------------------------------------------------------------
+    def got_text(self, text, when):
+        if text.startswith("NNNN") or "NNNN" in text[:6]:
+            if self.last_eom is None or (when - self.last_eom).total_seconds() > 10:
+                self.last_eom = when
+                self.decide(when, force=True)
+                self.on_event("eom", None, when)
+            return
+        i = text.find("ZCZC")
+        if i < 0:
+            return
+        text = text[i:]
+        if self.first_copy is None or (when - self.first_copy).total_seconds() > 10:
+            self.copies, self.first_copy = [], when
+        self.copies.append(text)
+        self.last_copy = when
+        if len(self.copies) >= 2 and same_vote(self.copies) and any(
+                a == b for i, a in enumerate(self.copies) for b in self.copies[i + 1:]):
+            self.decide(when)
+        elif len(self.copies) >= 3:
+            self.decide(when)
+
+    def tick(self, now=None):
+        if self.copies and self.last_copy is not None:
+            now = now or self.clock()
+            if (now - self.last_copy).total_seconds() >= SAME_VOTE_WAIT:
+                self.decide(now)
+
+    def decide(self, when, force=False):
+        copies, self.copies = self.copies, []
+        if not copies:
+            return
+        voted = same_vote(copies)
+        header = same_parse(voted) if voted else None
+        if header is None:
+            return
+        last = self.recent.get(header["raw"])
+        if last is not None and (when - last).total_seconds() < SAME_REPEAT_QUIET:
+            return
+        self.recent = {k: v for k, v in self.recent.items() if (when - v).total_seconds() < SAME_REPEAT_QUIET}
+        self.recent[header["raw"]] = when
+        header["copies"] = len(copies)
+        header["heard"] = self.first_copy or when
+        self.headers += 1
+        self.on_event("header", header, when)
+
+
+def same_summary(header, local_tz=None):
+    """'Tornado Warning for Greenville County, SC; Spartanburg County, SC until 15:30 (KGSP/NWS)'."""
+    until = header["expires"].astimezone(local_tz) if header.get("expires") else None
+    places = "; ".join(header["place_names"][:6]) + (f" and {len(header['places']) - 6} more"
+                                                      if len(header["places"]) > 6 else "")
+    return (f"{header['event_name']} for {places}" + (f" until {until:%H:%M}" if until else "")
+            + f" ({header['sender']}, {header['org_name']})")
+
+
+# ---- 26.12.13a: weather alerts from an RTL-SDR of their own ---------------------------------------------------
+# The Monitor runs rtl_fm (from the rtl-sdr package) on the SDR chosen in Settings, tuned to the NOAA Weather
+# Radio frequency chosen there, and decodes its audio. GQRX stays free, and the scanner can keep Weather Alert
+# Priority off (which would otherwise interrupt its calls to check the weather channel).
+SAME_NOAA_CHANNELS = [(162400000, "WX2"), (162425000, "WX4"), (162450000, "WX5"), (162475000, "WX3"),
+                      (162500000, "WX6"), (162525000, "WX7"), (162550000, "WX1")]
+SAME_FREQUENCY_CHOICES = [(str(hz), f"{hz / 1e6:.3f} MHz ({wx})") for hz, wx in SAME_NOAA_CHANNELS]
+SAME_DEFAULT_HZ = 162550000
+SAME_SDR_RATE = 48000                # rtl_fm's audio: 16-bit mono, 48 kHz
+SAME_SDR_KEEP = 300                  # seconds of audio kept, for recording the message
+SAME_SDR_RETRY_S = 30                # rtl_fm stopped: try again this long after
+SOURCE_WEATHER = "Weather radio (SDR)"
+RTL_DEVICE_RE = re.compile(r"^\s*(\d+):\s+(.*?),\s*(.*?),\s*SN:\s*(\S*)\s*$")
+SAME_PLAYERS = (["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(SAME_SDR_RATE), "-c", "1"],
+                ["paplay", "--raw", "--format=s16le", f"--rate={SAME_SDR_RATE}", "--channels=1"])
+
+
+def rtl_devices(run=subprocess.run):
+    """The RTL-SDRs plugged in, in the order rtl_fm numbers them: [(index, 'Realtek RTL2838UHIDIR', serial)].
+    None when rtl_test isn't installed. (rtl_test -t lists them, then stops: it tests only E4000 tuners.)"""
+    if not shutil.which("rtl_test"):
+        return None
+    try:
+        done = run(["rtl_test", "-t"], capture_output=True, text=True, timeout=8)
+        text = (done.stdout or "") + (done.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        parts = [exc.stdout, exc.stderr]
+        text = "".join(p.decode(errors="replace") if isinstance(p, bytes) else (p or "") for p in parts)
+    except OSError:
+        return None
+    found = []
+    for line in text.splitlines():
+        m = RTL_DEVICE_RE.match(line)
+        if m:
+            found.append((int(m.group(1)), " ".join(p for p in (m.group(2), m.group(3)) if p), m.group(4)))
+    return found
+
+
+def rtl_fm_problem(text, code):
+    """What rtl_fm's last words mean, for the settings page."""
+    low = (text or "").lower()
+    if "usb_claim_interface" in low or "resource busy" in low:
+        return ("That SDR is in use by another program (readsb, GQRX, SDRTrunk…): choose another SDR, or stop "
+                "that program.")
+    if "no supported devices" in low:
+        return "No RTL-SDR found: is it plugged in?"
+    if "failed to open" in low:
+        return f"Couldn't open the SDR ({text.strip()[-160:]})."
+    return f"rtl_fm stopped ({(text or '').strip()[-160:] or f'exit code {code}'})."
+
+
+class AudioRing:
+    """The last few minutes of 16-bit mono audio, with the time each piece came (for recording a message)."""
+
+    def __init__(self, keep=SAME_SDR_KEEP):
+        self.keep = keep
+        self.chunks = deque()
+        self.lock = threading.Lock()
+        self.last_packet = None
+
+    def add(self, when, data):
+        with self.lock:
+            self.chunks.append((when, data))
+            self.last_packet = when
+            limit = when - timedelta(seconds=self.keep)
+            while self.chunks and self.chunks[0][0] < limit:
+                self.chunks.popleft()
+
+    def receiving(self, now=None):
+        now = now or datetime.now()
+        return self.last_packet is not None and (now - self.last_packet).total_seconds() < 3
+
+    def segment(self, start, end, before=0.5, after=0.5):
+        lo, hi = start - timedelta(seconds=before), end + timedelta(seconds=after)
+        with self.lock:
+            return b"".join(d for t, d in self.chunks if lo <= t <= hi)
+
+    def level(self, seconds=1.0, rate=SAME_SDR_RATE):
+        """26.12.13b: loudness of the last `seconds` (dBFS), or None with no audio."""
+        import array
+        with self.lock:
+            data = b"".join(d for _t, d in list(self.chunks)[-max(1, int(seconds * rate * 2 / 4800) + 1):])
+        samples = array.array("h", data[:len(data) // 2 * 2][-int(seconds * rate) * 2:])
+        if not samples:
+            return None
+        rms = math.sqrt(sum(v * v for v in samples) / len(samples))
+        return 20 * math.log10(max(rms, 1.0) / 32768)
+
+
+class WeatherRadio(QObject):
+    """Weather alerts (SAME) from rtl_fm on an SDR of their own: logged, alerted, played aloud, and the spoken
+    message recorded and transcribed into the reception history as NOAA Weather Radio."""
+    same_event = pyqtSignal(str, object, object)     # ('header' | 'eom', header, when), from the reading thread
+    ended = pyqtSignal(int)                          # rtl_fm (that run) stopped
+    changed = pyqtSignal()
+    saved = pyqtSignal(str, object)
+
+    def __init__(self, monitor, rtl_fm=("rtl_fm",), players=SAME_PLAYERS, devices=rtl_devices):
+        super().__init__()
+        self.monitor = monitor
+        self.rtl_fm, self.players, self.devices = list(rtl_fm), players, devices
+        self.proc = self.player = self.decoder = self.audio = None
+        self.problem = self.last = self.listening = self.decoder_problem = ""
+        self.run_id = 0
+        self.open = None                    # the message being recorded: (header, start)
+        self.playing_for = None
+        self.lock = threading.Lock()
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(lambda: self.message_over(datetime.now()))
+        self.retry = QTimer(self)
+        self.retry.setSingleShot(True)
+        self.retry.timeout.connect(self.start)
+        self.same_event.connect(self.handle_same)
+        self.ended.connect(self.on_ended)
+        self.saved.connect(self.recording_saved)
+
+    def setting(self, key, default=""):
+        return str(self.monitor.settings.value(f"same/{key}", default))
+
+    def number(self, key, default):
+        try:
+            return float(self.setting(key, default))
+        except (TypeError, ValueError):
+            return float(default)
+
+    def enabled(self):
+        return self.setting("enabled", "false").lower() == "true"
+
+    def frequency(self):
+        hz = int(self.number("frequency", SAME_DEFAULT_HZ))
+        return hz if hz in dict(SAME_NOAA_CHANNELS) else SAME_DEFAULT_HZ
+
+    # -- running rtl_fm --------------------------------------------------------------------------------------
+    def start(self):
+        self.stop()
+        self.problem = self.decoder_problem = ""
+        if not self.enabled():
+            self.changed.emit()
+            return
+        try:
+            self.decoder = SameDecoder(SAME_SDR_RATE,
+                                       on_event=lambda kind, value, when: self.same_event.emit(kind, value, when))
+        except ImportError:
+            self.problem = "Weather alerts need numpy: sudo apt install python3-numpy, then restart the Monitor."
+            self.changed.emit()
+            return
+        if not shutil.which(self.rtl_fm[0]):
+            self.problem = "Weather alerts need rtl_fm: sudo apt install rtl-sdr."
+            self.changed.emit()
+            return
+        serial = self.setting("device", "")
+        if not serial:
+            self.problem = "Choose the SDR to use (Settings → Weather alerts)."
+            self.changed.emit()
+            return
+        self.audio = AudioRing()
+        run_id = self.run_id
+        threading.Thread(target=self.run, args=(run_id, serial), daemon=True).start()
+        self.changed.emit()
+
+    def run(self, run_id, serial):
+        devices = self.devices()
+        device = serial
+        if devices is not None:
+            same = [d for d in devices if d[2] == serial]
+            if not same:
+                return self.fail(run_id, f"The SDR with serial {serial} isn't plugged in.")
+            if len(same) > 1:
+                return self.fail(run_id, f"{len(same)} SDRs have the serial {serial}, so they can't be told apart: "
+                                         "give one a new serial with rtl_eeprom -s.")
+            device = str(same[0][0])
+        hz = self.frequency()
+        gain, ppm = self.number("gain", -1), int(self.number("ppm", 0))
+        cmd = self.rtl_fm + ["-d", device, "-f", str(hz), "-M", "fm", "-s", str(SAME_SDR_RATE), "-p", str(ppm)] \
+            + (["-g", f"{gain:g}"] if gain >= 0 else []) + ["-"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        except OSError as exc:
+            return self.fail(run_id, f"rtl_fm didn't start: {exc}")
+        with self.lock:
+            if run_id != self.run_id:
+                proc.terminate()
+                return None
+            self.proc = proc
+        self.listening = f"{hz / 1e6:.3f} MHz with the SDR {serial}"
+        errors = []
+        threading.Thread(target=self.read_errors, args=(proc, errors), daemon=True).start()
+        self.changed.emit()
+        first = True
+        while True:
+            data = proc.stdout.read(4800)                       # 50 ms
+            if not data:
+                break
+            self.audio.add(datetime.now(), data)
+            if first:                                           # 26.12.13b: the status shows audio has come
+                first = False
+                self.changed.emit()
+            decoder = self.decoder
+            if decoder is not None:
+                try:
+                    decoder.feed(data)
+                except Exception as exc:          # noqa: BLE001  a decoder problem must not stop the radio
+                    self.decoder_problem = f"{type(exc).__name__}: {exc}"
+            player = self.player
+            if player is not None:
+                try:
+                    player.stdin.write(data)
+                    player.stdin.flush()
+                except (OSError, ValueError, AttributeError):
+                    self.player = None
+        proc.wait()
+        time.sleep(0.2)                                         # let the last error lines arrive
+        if run_id == self.run_id:
+            self.problem = rtl_fm_problem(" ".join(errors[-3:]), proc.returncode)
+            self.ended.emit(run_id)
+        return None
+
+    @staticmethod
+    def read_errors(proc, errors):
+        for line in proc.stderr:
+            text = line.decode(errors="replace").strip()
+            if text:
+                errors.append(text)
+                del errors[:-12]
+
+    def fail(self, run_id, text):
+        if run_id == self.run_id:
+            self.problem = text
+            self.ended.emit(run_id)
+
+    def on_ended(self, run_id):
+        if run_id == self.run_id and self.enabled():
+            self.listening = ""
+            self.retry.start(SAME_SDR_RETRY_S * 1000)
+        self.changed.emit()
+
+    def stop(self):
+        with self.lock:
+            self.run_id += 1
+            proc, self.proc = self.proc, None
+        self.retry.stop()
+        self.stop_playing()
+        self.decoder = None
+        self.listening = ""
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def shutdown(self):
+        self.timer.stop()
+        self.stop()
+
+    def status(self):
+        if not self.enabled():
+            return "Off."
+        if self.problem:
+            return self.problem + (f" Trying again in {SAME_SDR_RETRY_S} s." if self.retry.isActive() else "")
+        if not self.listening:
+            return "Starting…"
+        text = f"Listening on {self.listening}."
+        if self.audio is not None and self.audio.receiving():
+            level = self.audio.level()
+            if level is not None:
+                text += f" Audio level {level:.0f} dBFS."
+        elif self.audio is not None and self.audio.last_packet is not None:
+            text += (f" No audio from the SDR for {(datetime.now() - self.audio.last_packet).total_seconds():.0f} s "
+                     "(rtl_fm has stalled?).")
+        elif self.audio is not None:
+            text += " No audio from the SDR yet."
+        if self.decoder_problem:
+            text += f" Decoder problem: {self.decoder_problem}"
+        return text + (f" Last: {self.last}" if self.last else " No alerts heard yet.")
+
+    # -- playing an alert aloud ------------------------------------------------------------------------------
+    def start_playing(self):
+        if self.player is not None and self.player.poll() is None:
+            return
+        for cmd in self.players:
+            if shutil.which(cmd[0]):
+                try:
+                    self.player = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                   stderr=subprocess.DEVNULL)
+                    return
+                except OSError:
+                    continue
+        self.monitor.statusBar().showMessage("Weather alert: can't play it aloud (needs aplay: sudo apt install "
+                                             "alsa-utils).", 15000)
+
+    def stop_playing(self):
+        player, self.player = self.player, None
+        if player is None:
+            return
+
+        def finish():
+            try:
+                player.stdin.close()
+                player.wait(timeout=5)                         # plays what it has, then ends
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                player.kill()
+        threading.Thread(target=finish, daemon=True).start()
+
+    # -- alerts ----------------------------------------------------------------------------------------------
+    def handle_same(self, kind, header, when):
+        """On the main thread: a decoded header (log, alert, play, start recording) or an end-of-message."""
+        s = self.monitor.settings
+        if kind == "eom":
+            self.last = f"{when:%H:%M:%S} end of message."
+            self.message_over(when)
+            self.changed.emit()
+            return
+        wanted = same_wanted(header, same_county_filter(s.value("same/counties", "")),
+                             str(s.value("same/events", "no_tests")))
+        summary = same_summary(header)
+        details = summary + ("" if header.get("copies", 3) >= 2 else " (read from one copy only)")
+        row = [when.strftime("%Y-%m-%d %H:%M:%S"), "Weather alert (SAME)", header["event_name"],
+               gqrx_frequency_text(self.frequency()), details, header["raw"]]
+        log_mode_alert(self.monitor, row)
+        self.last = f"{when:%H:%M:%S} {summary}" + ("" if wanted else " (logged; not one you alert on)")
+        if wanted:
+            if self.setting("play", "true").lower() == "true":
+                self.start_playing()
+            try:
+                self.monitor.notify(f"Weather alert: {header['event_name']}", details, "wx_alert")
+            except Exception as exc:          # noqa: BLE001  (reported, never silent)
+                mode_alert_problem(row[0], "Weather alert (SAME)", f"showing or sending it failed: {exc}")
+        else:
+            self.monitor.statusBar().showMessage(f"Weather alert logged (not one you alert on): {summary}", 20000)
+        if self.setting("record", "true").lower() == "true" and self.audio is not None:
+            if self.open is not None:
+                self.message_over(when)
+            self.open = (header, header.get("heard") or when)
+        if self.open is not None or self.player is not None:
+            self.timer.start(SAME_MESSAGE_LONGEST * 1000)
+        self.changed.emit()
+
+    def message_over(self, when, wait=False):
+        """The spoken message ended (or ran too long): stop playing; into the history, recorded and transcribed."""
+        self.timer.stop()
+        self.stop_playing()
+        opened, self.open = self.open, None
+        if opened is None:
+            return
+        header, start = opened
+        self.record(header, start, max(when, start + timedelta(seconds=1)), wait)
+
+    def record(self, header, start, end, wait=False):
+        m = self.monitor
+        s0, e0 = start.replace(microsecond=0), end.replace(microsecond=0)
+        seconds = max(0.0, (end - start).total_seconds())
+        channel = header["event_name"]
+        row = [s0.strftime("%Y-%m-%d %H:%M:%S"), e0.strftime("%Y-%m-%d %H:%M:%S"), f"{seconds:.1f}",
+               "NOAA Weather Radio", "NOAA Weather Radio", channel, gqrx_frequency_text(self.frequency()), "—", "—"]
+        values = dict(zip(HEADERS, row))
+        values.update({"Site": "—", "Unit ID": "—", "Mode": "NFM", "RSSI": "—"})
+        m.add_row(row)
+        m.add_stat(row)
+        try:
+            m.activity_watch.reception(row, [])
+        except Exception as exc:          # analysis must never stop logging
+            m.statusBar().showMessage(f"Activity Watch: {exc}", 5000)
+        m.check_alerts(values)
+        m.write_history_row(row)
+        name = ""
+        raw = self.audio.segment(start, end) if self.audio is not None else b""
+        if len(raw) >= SAME_SDR_RATE * 2 // 4:
+            folder = audio_day_dir(s0)
+            folder.mkdir(parents=True, exist_ok=True)
+            base = f"{s0:%H%M%S}_{safe_file_part(channel)}_wx"
+            path, n = folder / f"{base}.mp3", 2
+            while path.exists():
+                path, n = folder / f"{base}_{n}.mp3", n + 1
+            name = path.name
+            tags = {"title": f"{s0:%H:%M:%S} {channel}", "artist": "NOAA Weather Radio", "album": "NOAA Weather Radio",
+                    "album_artist": "SDS100 Monitor", "date": f"{s0:%Y-%m-%d}", "genre": "Weather",
+                    "comment": f"Frequency: {row[6]}; SAME: {header['raw']}", "encoded_by": f"SDS100 Monitor v{VERSION}"}
+            audio_row = row[:8] + ["—", "—", "NFM", "—", f"{len(raw) / (SAME_SDR_RATE * 2):.1f}", name]
+            job = (raw, path, tags, audio_row)
+            if wait:
+                self.encode(*job)
+            else:
+                threading.Thread(target=self.encode, args=job, daemon=True).start()
+        write_source([row[0], row[5], SOURCE_WEATHER, name, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "",
+                      header["raw"]])
+        self.changed.emit()
+
+    def encode(self, raw, path, tags, audio_row):
+        try:
+            encode_mp3(raw, path, SAME_SDR_RATE, tags)
+            index_recording(audio_row)
+            self.saved.emit(str(path), audio_row)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self.last = f"weather message recording not saved: {exc}"
+            self.changed.emit()
+
+    def recording_saved(self, path, row):
+        self.monitor.external_audio_saved(Path(path), row, False)
+
+
 class GqrxAudio:
     """Keeps the last few minutes of GQRX's UDP audio (16-bit mono, 48 kHz), with the time each packet came."""
 
@@ -32248,14 +33982,20 @@ class GqrxReceiver(QObject):
                             self.finished.emit(rec)
                     self.state.emit({"hz": hz, "mode": mode, "level": level, "sql": sql, "when": now,
                                      "open": tracker.current is not None})
-                    time.sleep(poll)
+                    # 26.12.12b: hang up between readings. GQRX 2.17 crashes when Remote control is turned
+                    # off while a client is connected (stop_server() closes each socket while going through
+                    # the list that its disconnect handler removes it from), so stay connected only for the
+                    # few milliseconds a reading takes. Scanning keeps its connection: it steps quickly.
+                    break
             except (OSError, ValueError, IndexError) as exc:
                 self.state.emit({"error": f"Lost GQRX ({exc}); trying again."})
                 for rec in tracker.finish():
                     if self.log_now:
                         self.finished.emit(rec)
+                continue
             finally:
                 link.close()
+            time.sleep(poll)
 
     def send_commands(self, link):
         """Send what tune() queued (on the reading thread's connection)."""
@@ -32473,7 +34213,7 @@ class GqrxReceiver(QObject):
         m = self.monitor
         start, end = rec["start"].replace(microsecond=0), rec["end"].replace(microsecond=0)
         seconds = max(0.0, (rec["end"] - rec["start"]).total_seconds())
-        department, channel = self.names_for(rec["hz"], rec["mode"])
+        department, channel = rec.get("names") or self.names_for(rec["hz"], rec["mode"])
         row = [start.strftime("%Y-%m-%d %H:%M:%S"), end.strftime("%Y-%m-%d %H:%M:%S"), f"{seconds:.1f}",
                self.system_name(), department, channel, gqrx_frequency_text(rec["hz"]), "—", "—"]
         values = dict(zip(HEADERS, row))
@@ -33820,6 +35560,7 @@ SETTINGS_PAGES = [
     ("info_panel", "Scanner Information panel", "appearance"),
     ("widget", "Plasma widget", "appearance"),
     ("remote", "Phone remote", None),
+    ("feed", "Streaming", None),
     ("audio", "PC audio capture", None),
     ("transcription", "Transcription", None),
     ("live_transcript", "Live Transcript", "transcription"),
@@ -33836,6 +35577,7 @@ SETTINGS_PAGES = [
     ("receivers", "Other receivers", None),
     ("sdrtrunk", "SDRTrunk", "receivers"),
     ("gqrx", "GQRX", "receivers"),
+    ("same", "Weather alerts (SAME)", "receivers"),
     ("rdio", "Rdio Scanner", "receivers"),
     ("maps", "GPS and maps", None),
     ("reports", "Reports", None),
@@ -34325,7 +36067,7 @@ class SettingsWindow(QWidget):
         again.clicked.connect(fill_addresses)
         copy.clicked.connect(lambda: copy_text(url()))
         newkey.clicked.connect(make_new_key)
-        r.changed.connect(refresh)
+        connect_while_alive(r.changed, status, refresh)     # v1.2.21: not after Settings is closed
         fill_addresses()
 
     def page_audio(self, layout):
@@ -34703,6 +36445,106 @@ class SettingsWindow(QWidget):
     def page_gqrx(self, layout):
         dialog = GqrxDialog(self.monitor)
         self.embed(layout, dialog, dialog.save)
+
+    def page_same(self, layout):
+        m = self.monitor
+        self.note(layout, "Decodes NOAA Weather Radio alerts (SAME) with an RTL-SDR of its own, so the scanner can "
+                          "scan with Weather Alert Priority off (no more clipped calls) and GQRX stays free. The "
+                          "Monitor runs the SDR itself with rtl_fm (sudo apt install rtl-sdr). Choose an SDR nothing "
+                          "else uses: readsb, GQRX and SDRTrunk each hold theirs.")
+        devices = rtl_devices() or []
+        saved = str(m.settings.value("same/device", ""))
+        choices = [("", "Choose an SDR…")] + [(serial, f"SN {serial}: {label} (device {index})")
+                                              for index, label, serial in devices]
+        if saved and saved not in [c[0] for c in choices]:
+            choices.append((saved, f"SN {saved} (not plugged in now)"))
+        if not devices:
+            choices.append(("", "No RTL-SDR found (is rtl-sdr installed and the SDR plugged in?)"))
+        serials = [d[2] for d in devices]
+        self.group(layout, "WEATHER RADIO", [
+            SettingField("same/enabled", "Decode weather alerts", "bool", "false"),
+            SettingField("same/frequency", "NOAA Weather Radio frequency", "choice", str(SAME_DEFAULT_HZ),
+                         choices=SAME_FREQUENCY_CHOICES,
+                         tip="Your nearest transmitter's frequency is listed by county at weather.gov/nwr."),
+            SettingField("same/device", "SDR", "choice", "", choices=choices,
+                         tip="Listed by serial number, so it stays the same SDR when others are plugged in."),
+            SettingField("same/gain", "SDR gain", "int", -1, lo=-1, hi=50, suffix=" dB", special="Automatic"),
+            SettingField("same/ppm", "Frequency correction", "int", 0, lo=-200, hi=200, suffix=" ppm",
+                         tip="Only for an SDR that is off frequency; RTL-SDR Blog dongles need 0."),
+        ])
+        self.group(layout, "ALERTS", [
+            SettingField("same/events", "Alert on", "choice", "no_tests", choices=SAME_EVENT_CHOICES),
+            SettingField("same/counties", "Counties", "lines", "",
+                         tip="One a line: a FIPS code (045045) or a name (Greenville SC). Empty = every county."),
+            SettingField("same/play", "Play alerts aloud", "bool", "true",
+                         tip="For an alert you alert on: the attention tone and the message, through this "
+                             "computer's speakers, until the end of the message."),
+            SettingField("same/record", "Record and transcribe the spoken message", "bool", "true"),
+        ])
+        if len(serials) != len(set(serials)):
+            self.note(layout, "Two or more SDRs have the same serial number, so they can't be told apart. Give one a "
+                              "new serial with rtl_eeprom -s (with only that SDR plugged in), then replug it.")
+        self.note(layout, "Every alert is logged (Modes → Weather and Tone-Out); only those for your counties and "
+                          "events sound, play and go to the phone (Alerts → Alert sounds and Phone alerts: Weather "
+                          "alert). The spoken message joins the reception history as NOAA Weather Radio, "
+                          "with its recording and transcript.")
+        status = self.note(layout, "")
+
+        def show():
+            set_text(status, "Status: " + m.weather.status())
+        show()
+        connect_while_alive(m.weather.changed, status, show)
+        refresh = QTimer(status)                                # 26.12.13b: keeps the status (and level) current
+        refresh.timeout.connect(show)
+        refresh.start(2000)
+
+        def after(changed):
+            if any(k.startswith("same/") for k in changed):
+                m.weather.start()
+                show()
+        self.after(after)
+
+    def page_feed(self, layout):
+        m = self.monitor
+        self.note(layout, "Sends what PC audio capture hears (or the SDS200's network audio) to a streaming server "
+                          "as one continuous MP3 stream, like ProScan's Source Client: Broadcastify, or your own "
+                          "Icecast or Shoutcast server. The channel being heard becomes the stream's title. "
+                          "PC audio capture must be on; recording doesn't have to be.")
+        self.group(layout, "SERVER", [
+            SettingField("feed/enabled", "Stream to the server", "bool", "false"),
+            SettingField("feed/server", "Server type", "choice", "icecast", choices=FEED_SERVERS),
+            SettingField("feed/host", "Address", "text", "", placeholder="audio9.broadcastify.com"),
+            SettingField("feed/port", "Port", "int", 80, lo=1, hi=65535),
+            SettingField("feed/mount", "Mount", "text", "/", placeholder="/abcd1234 (Icecast only)"),
+            SettingField("feed/user", "User name", "text", "source", tip="Icecast's source user (normally source)"),
+            SettingField("feed/password", "Password", "password", ""),
+        ])
+        self.group(layout, "AUDIO", [
+            SettingField("feed/bitrate", "Bit rate", "choice", "16", choices=[(b, f"{b} kbps") for b in FEED_BITRATES]),
+            SettingField("feed/samplerate", "Sample rate", "choice", "22050",
+                         choices=[(r, f"{int(r) / 1000:g} kHz") for r in FEED_SAMPLE_RATES]),
+        ])
+        self.note(layout, "Broadcastify asks for 16 kbps at 22.05 kHz, mono. Your feed's address, port, mount and "
+                          "password are on the feed's technicals page at Broadcastify.")
+        self.group(layout, "STREAM DETAILS", [
+            SettingField("feed/name", "Name", "text", "SDS100 Monitor"),
+            SettingField("feed/description", "Description", "text", ""),
+            SettingField("feed/genre", "Genre", "text", "Scanner"),
+            SettingField("feed/public", "List it in the server's public directory", "bool", "false"),
+        ])
+        self.group(layout, "TITLE (NOW PLAYING)", [
+            SettingField("feed/tags", "Send what is being heard as the title", "bool", "true"),
+            SettingField("feed/tag_format", "Title", "text", "{system} - {department} - {channel}",
+                         tip="{system} {department} {channel} {frequency} {talkgroup} {unit}"),
+            SettingField("feed/idle_text", "While quiet", "text", "Scanning"),
+        ])
+        status = self.note(layout, "Status: " + m.feed.status)
+        connect_while_alive(m.feed.status_changed, status, lambda t: set_text(status, "Status: " + t))
+
+        def after(changed):
+            if any(k.startswith("feed/") for k in changed):
+                m.feed.start()
+        self.after(after)
 
     def page_rdio(self, layout):
         dialog = RdioDialog(self.monitor)
@@ -37050,6 +38892,56 @@ class LiveTranscriptView(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
 
 
+class ManualWindowDrag(QObject):
+    """26.12.13c: moves a window by following the mouse until the button is let go: for X11 window managers
+    that can't move a window for it (no _NET_WM_MOVERESIZE, e.g. twm). Wayland never needs it."""
+    active = None
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.offset = QCursor.pos() - window.frameGeometry().topLeft()
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseMove:
+            try:
+                self.window.move(QCursor.pos() - self.offset)
+            except RuntimeError:
+                self.finish()
+            return True
+        if kind == QEvent.Type.MouseButtonRelease:
+            self.finish()
+            return True
+        return False
+
+    def finish(self):
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        if ManualWindowDrag.active is self:
+            ManualWindowDrag.active = None
+
+
+def start_window_drag(window):
+    """Let the window manager move `window` (works on Wayland and on X11 window managers that follow EWMH);
+    where it can't, move it by following the mouse. True if a move started."""
+    handle = window.windowHandle()
+    try:
+        if handle is not None and handle.startSystemMove():
+            return True
+    except (AttributeError, RuntimeError):
+        pass
+    if QApplication.platformName().startswith("wayland"):
+        return False                                   # Wayland: a window can't place itself
+    if ManualWindowDrag.active is not None:
+        ManualWindowDrag.active.finish()
+    drag = ManualWindowDrag(window)
+    ManualWindowDrag.active = drag
+    QApplication.instance().installEventFilter(drag)
+    return True
+
+
 class LiveTranscriptTitle(QWidget):
     """The panel's title bar, in the theme's style. Dragging it moves the panel (Qt's own docking: double-click
     docks or floats it); its two buttons float/dock and hide."""
@@ -37105,6 +38997,15 @@ class LiveTranscriptTitle(QWidget):
         if self.button_at(event.position()) is not None:
             event.accept()
             return
+        # 26.12.13c: floating, the window manager moves it. Under Wayland a window can't move itself, and GNOME
+        # ignores Qt's own dragging of a floating panel (KDE goes along with it); asking the compositor works
+        # on both, and on X11. Docked, the dock widget still drags it out of the main window.
+        # Where the window manager can't (X11 without EWMH), follow the mouse ourselves: Qt's own dragging of a
+        # frameless floating panel isn't reliable on every window manager.
+        if self.dock.isFloating() and event.button() == Qt.MouseButton.LeftButton:
+            if start_window_drag(self.dock):
+                event.accept()
+                return
         event.ignore()                     # the dock widget moves the panel
 
     def mouseReleaseEvent(self, event):
@@ -38084,6 +39985,11 @@ class Monitor(QMainWindow):
         if self.audio is not None:
             self.audio.taps.append(self.remote.audio_tap)
         QTimer.singleShot(0, self.remote.start)
+        self.feed = FeedStreamer(self)                 # 26.12.11a: Settings → Streaming
+        self.feed.status_changed.connect(self.feed_status)
+        if self.audio is not None:
+            self.audio.taps.append(self.feed.audio_tap)
+        QTimer.singleShot(0, self.feed.start)
         self.places_window = None
         self.antenna_test = AntennaTester(self)
         self.antenna_window = None
@@ -38102,6 +40008,8 @@ class Monitor(QMainWindow):
         QTimer.singleShot(0, self.sdrtrunk.start)
         self.gqrx = GqrxReceiver(self)            # v1.1.95: GQRX as a second receiver
         QTimer.singleShot(0, self.gqrx.start)
+        self.weather = WeatherRadio(self)         # 26.12.13a: weather alerts (SAME) from an SDR of their own
+        QTimer.singleShot(0, self.weather.start)
         self.aircraft_window = None
         self.menu_parts = []              # a long scanner menu arrives in parts (v1.1.59)
         self.menu_parts_timer = None
@@ -38153,6 +40061,16 @@ class Monitor(QMainWindow):
         self.reconnect_timer = QTimer(self)
         self.reconnect_timer.setSingleShot(True)
         self.reconnect_timer.timeout.connect(lambda: self.start_connection(auto=True))
+        self.msm_active = False                     # v1.2.22: the scanner is in Mass Storage mode
+        self.msm_returning = 0                      # reconnect attempts left after it
+        self.msm_back_at = None                     # time.monotonic() it is due back, None = until restarted
+        self.msm_timer = QTimer(self)
+        self.msm_timer.setSingleShot(True)
+        self.msm_timer.timeout.connect(self.mass_storage_over)
+        self.msm_tick = QTimer(self)
+        self.msm_tick.setInterval(1000)
+        self.msm_tick.timeout.connect(self.mass_storage_status)
+        self.link_server = start_link_server(self)  # v1.2.22: SDS-Manager → Switch Scanner to Mass Storage
         # Watchdog: notices a scanner that stops answering while the port stays open.
         self.watchdog = QTimer(self)
         self.watchdog.timeout.connect(self.check_responding)
@@ -38888,6 +40806,7 @@ class Monitor(QMainWindow):
         tools_menu = self.menuBar().addMenu("Tools")
         settings_action = tools_menu.addAction("Settings…", lambda: self.open_settings())     # v1.2.0
         tools_menu.addAction("Phone Remote…", lambda: self.open_settings("remote"))          # v1.2.1
+        tools_menu.addAction("Streaming…", lambda: self.open_settings("feed"))                # 26.12.11a
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
         settings_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
         tools_menu.addSeparator()
@@ -38895,6 +40814,7 @@ class Monitor(QMainWindow):
         tools_menu.addAction("Custom Search…", lambda: self.custom_search.open())
         tools_menu.addAction("Antenna Test…",
                              lambda: self.open_analysis("antenna_window", AntennaTestWindow))
+        tools_menu.addAction("FCC License Lookup…", lambda: self.open_fcc_lookup())       # 26.12.11a
         tools_menu.addSeparator()
         scanner_sub = tools_menu.addMenu("Scanner")
         scanner_sub.addAction("Scanner Screen…", lambda: self.screen_mirror.open())
@@ -38983,6 +40903,10 @@ class Monitor(QMainWindow):
         modes_menu.addSeparator()
         modes_menu.addAction("Scanner Recordings…",
                              lambda: self.open_analysis("screc_window", ScannerRecordingsWindow))
+        msm_action = modes_menu.addAction("Mass Storage Mode…", self.mass_storage_mode)     # v1.2.22
+        msm_action.setToolTip("Show the scanner's SD card to this PC as a drive without unplugging it; "
+                              "the scanner comes back in Serial Port mode by itself")
+        modes_menu.setToolTipsVisible(True)
         modes_menu.addSeparator()
         modes_menu.addAction("Resume Scan", lambda: self.modes_window.resume_scan())
         for dock in self.docks:
@@ -40022,9 +41946,9 @@ class Monitor(QMainWindow):
 
     def start_window_move(self):
         """Move the window with the mouse (used without a title bar)."""
-        handle = self.windowHandle()
-        if handle is not None and not self.isFullScreen():
-            handle.startSystemMove()
+        if self.isFullScreen():
+            return
+        start_window_drag(self)
 
     def resizeEvent(self, event):
         # v1.2.2: the LCARS frame covers the whole window, behind the docks.
@@ -40045,6 +41969,93 @@ class Monitor(QMainWindow):
     def open_analyze(self, mode=None):
         self.analyze.open(mode)
 
+
+    # ---- FCC License Lookup (26.12.11a) ----------------------------------------
+    def open_fcc_lookup(self, frequency=None):
+        w = getattr(self, "fcc_window", None)
+        if w is None or is_deleted(w):
+            w = self.fcc_window = FccLookupWindow(self)
+        w.show()
+        w.raise_()
+        w.activateWindow()
+        if frequency:
+            w.set_frequency(frequency)
+        return w
+
+    # ---- Mass Storage without unplugging (v1.2.22) -------------------------
+    def ask_mass_storage(self):
+        """None if cancelled, else minutes (0 = until the scanner is switched off and on)."""
+        dlg = MassStorageDialog(self, int_or(self.settings.value("msm/minutes", 10), 10),
+                                str(self.settings.value("msm/until_restart", "false")).lower() == "true")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        minutes = dlg.choice()
+        if minutes:
+            self.settings.setValue("msm/minutes", minutes)
+        self.settings.setValue("msm/until_restart", "true" if minutes == 0 else "false")
+        return minutes
+
+    def mass_storage_mode(self, minutes=None, seconds=None, asked_by=""):
+        if not (self.connected and self.thread and self.thread.isRunning()):
+            QMessageBox.information(self, "Mass Storage Mode",
+                                    "Connect to the scanner first (over USB, in Serial Port mode).")
+            return False
+        if self.current_link == "lan":
+            QMessageBox.information(self, "Mass Storage Mode",
+                                    "Mass Storage works over the scanner's USB cable, not the network.")
+            return False
+        if minutes is None and seconds is None:
+            minutes = self.ask_mass_storage()
+            if minutes is None:
+                return False
+        if seconds is None:
+            seconds = minutes * 60
+        command = msm_command(seconds=seconds)
+        seconds = int(command.split(",")[1])
+        self.msm_active = True
+        self.msm_returning = 0
+        self.reconnect_timer.stop()
+        self.user_stopped = True                    # not a lost connection: no reconnecting meanwhile
+        self.release_diagnostic_key()
+        self.thread.send_command(command)           # sent last, as the port closes (after PSI,0)
+        self.thread.stop()
+        self.console.output("SENT: " + command)
+        if seconds:
+            self.msm_back_at = time.monotonic() + seconds + MSM_REBOOT_SECONDS
+            self.msm_timer.start((seconds + MSM_REBOOT_SECONDS) * 1000)
+        else:
+            self.msm_back_at = None
+            self.msm_timer.stop()
+        self.msm_tick.start()
+        self.mass_storage_status()
+        self.statusBar().showMessage(("Asked by SDS-Manager: " if asked_by else "")
+                                     + "The scanner is switching to Mass Storage; its SD card appears as a drive "
+                                     "in a few seconds.", 15000)
+        return True
+
+    def mass_storage_status(self):
+        if not self.msm_active:
+            self.msm_tick.stop()
+            return
+        if self.msm_back_at is None:
+            text = "MASS STORAGE • until the scanner is switched off and on; then press CONNECT"
+        else:
+            left = max(0, int(self.msm_back_at - time.monotonic()))
+            text = f"MASS STORAGE • back in Serial Port mode and reconnecting in {left // 60}:{left % 60:02d}"
+        set_text(self.status, text)
+        set_css(self.status, "color:#7fb2ff;")
+
+    def mass_storage_over(self):
+        """The time is up and the scanner has had time to restart: connect again."""
+        self.end_mass_storage()
+        self.msm_returning = MSM_RETURN_TRIES
+        self.start_connection(auto=True)
+
+    def end_mass_storage(self):
+        self.msm_active = False
+        self.msm_back_at = None
+        self.msm_timer.stop()
+        self.msm_tick.stop()
 
     # ---- Connection management ----------------------------------------------
     def auto_reconnect_toggled(self, on):
@@ -41664,6 +43675,10 @@ class Monitor(QMainWindow):
             self.release_diagnostic_key()
             self.thread.stop()
             return
+        if self.msm_active:                          # v1.2.22: back early (switched off and on, say)
+            self.end_mass_storage()
+            self.start_connection(auto=False)
+            return
         if self.reconnect_timer.isActive():
             self.cancel_reconnect("Reconnecting stopped.")
             return
@@ -41757,6 +43772,13 @@ class Monitor(QMainWindow):
             retry = (self.auto_reconnect_box.isChecked() and not self.user_stopped
                      and (self.auto_attempt or self.had_connection))
             self.had_connection = False
+            if self.msm_active:                      # v1.2.22: switched to Mass Storage on purpose
+                self.mass_storage_status()
+                return
+            if self.msm_returning > 0 and not self.user_stopped:
+                self.msm_returning -= 1              # still restarting: try again shortly
+                self.schedule_reconnect()
+                return
             if retry:
                 self.schedule_reconnect()
                 return
@@ -41771,6 +43793,9 @@ class Monitor(QMainWindow):
             self.glt_owners.clear()
             self.had_connection = True
             self.reconnect_attempts = 0
+            if self.msm_returning:
+                self.statusBar().showMessage("The scanner is back in Serial Port mode.", 8000)
+            self.msm_returning = 0
             self.last_rx = time.monotonic()
             self.discovery.connection_changed(True)
             self.custom_search.connection_changed(True)
@@ -41790,6 +43815,9 @@ class Monitor(QMainWindow):
                     and self.audio.stream_url != rtsp_url(self.lan_address(), self.audio.stream_path)):
                 self.start_network_audio()
         elif message.startswith("ERROR:"):
+            if self.msm_active or self.msm_returning:   # v1.2.22: the port comes and goes meanwhile
+                self.statusBar().showMessage(message.splitlines()[0], 10000)
+                return
             if self.auto_reconnect_box.isChecked() and (self.auto_attempt or self.had_connection):
                 # No dialog while reconnecting automatically; it would pile up.
                 self.statusBar().showMessage(message.splitlines()[0], 10000)
@@ -42021,6 +44049,7 @@ class Monitor(QMainWindow):
                 self.event_alerted = self.check_alerts(display)
                 if self.audio is not None:
                     self.audio.begin()
+                self.feed.reception(info)              # the stream's title
                 try:
                     self.gqrx.follow_scanner(info)        # v1.1.96
                 except Exception as exc:          # GQRX must never stop monitoring
@@ -42057,9 +44086,15 @@ class Monitor(QMainWindow):
             set_text(self.status, "SCANNING")
             set_css(self.status, "color:#e6a65a; font-size:22px; font-weight:bold;")
 
+    def feed_status(self, text):
+        """The streamer's state (from its thread): status bar for changes worth seeing."""
+        if text.startswith(("Streaming to", "Disconnected", "Not streaming")):
+            self.statusBar().showMessage("Streaming: " + text, 10000)
+
     def finish_event(self):
         if self.reception is None:
             return
+        self.feed.reception(None)
         event = self.reception
         self.reception = None
         # Duration is approximate because GSI is polled rather than
@@ -42346,8 +44381,10 @@ class Monitor(QMainWindow):
         self.map_server.shutdown()
         self.widget_server.shutdown()
         self.remote.shutdown()
+        self.feed.stop()
         self.sdrtrunk.shutdown()
         self.gqrx.shutdown()
+        self.weather.shutdown()
         self.rdio_server.shutdown()
         if self.transcription_window is not None:
             self.transcription_window.hide()
@@ -42869,6 +44906,7 @@ if __name__ == "__main__":
     QApplication.setApplicationName(APP_ID)
     QApplication.setDesktopFileName(APP_ID)
     app = QApplication(sys.argv)
+    install_error_log()                                        # v1.2.21: log handler errors, keep running
     transcript_command = live_transcript_command(sys.argv)      # 1.2.12: --toggle-transcript and the like
     if not os.environ.get("SDS100_MONITOR_TEST_CLOSE_MS") and bring_forward_running(
             message=f"transcript {transcript_command}" if transcript_command else "show"):

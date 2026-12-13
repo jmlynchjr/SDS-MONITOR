@@ -24,7 +24,7 @@ def run(script, home, *args, answer=None):
 
 class VersionTests(unittest.TestCase):
     def test_version_is_the_same_everywhere(self):
-        self.assertRegex(VERSION, r"^\d+\.\d+\.\d+(-personal)?$")
+        self.assertRegex(VERSION, r"^(\d+\.\d+\.\d+|\d{2}\.\d{2}\.\d{2}[a-z])(-personal)?$")
         install = (PROGRAM_DIR / "install.sh").read_text()
         self.assertIn(f'DEST="$HOME/SDS100Monitor-{VERSION}"', install)
         self.assertIn(f"sds100-monitor-{VERSION}.desktop", install)

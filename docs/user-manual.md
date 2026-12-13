@@ -1,12 +1,12 @@
 # SDS100 Monitor User Manual
 
-Version 1.2.20 · by J. Lynch, developed with the help of AI (Anthropic's Claude) · [PDF with each release](https://github.com/jmlynchjr/SDS-MONITOR/releases)
+Version 26.12.13c · by J. Lynch, developed with the help of AI (Anthropic's Claude) · [PDF with each release](https://github.com/jmlynchjr/SDS-MONITOR/releases)
 
 Use the outline button (☰) at the top right of this file to jump to a chapter.
 
 ## About this manual
 
-This manual describes **SDS100 Monitor version 1.2.20**, a Linux program for monitoring and controlling a Uniden SDS100 scanner from a PC over its USB cable. It also works with the SDS150, and with the SDS200 over USB or its network port (chapter 3). It runs on desktop Linux PCs and on the Raspberry Pi (chapter 25).
+This manual describes **SDS100 Monitor version 26.12.13c**, a Linux program for monitoring and controlling a Uniden SDS100 scanner from a PC over its USB cable. It also works with the SDS150, and with the SDS200 over USB or its network port (chapter 3). It runs on desktop Linux PCs and on the Raspberry Pi (chapter 25).
 
 The chapters follow the program's menus and panels. Chapters 1 to 4 cover installing, connecting and the main window, and are worth reading first. The rest can be read as you need them.
 
@@ -57,6 +57,10 @@ SDS100 Monitor connects to the SDS100's USB port and reads the scanner's status 
 - keep the scanner's **location** updated from a GPS, and put places mentioned in calls on a **map**;
 - be operated from a cheap **USB macro keypad**;
 - run the scanner's **Weather Alert** and **Tone-Out** modes with alerts, and play the scanner's own **recordings**;
+- decode **NOAA weather alerts** with an RTL-SDR of its own, so the scanner keeps scanning;
+- **stream** what the scanner hears to Broadcastify or another Icecast server;
+- look up who is licensed on a frequency in the **FCC's licence data**;
+- switch the scanner to **Mass Storage** and back without unplugging it;
 - look up **ten codes** by agency and location, and decode them in transcripts;
 - read an ADS-B receiver (readsb or dump1090) on the same PC: **emergency squawk alerts**, watched aircraft, and **aircraft matched to callsigns** heard on airband;
 - write a **daily report** of each day (window, PDF or HTML), and give each incident a one-line **headline**;
@@ -99,9 +103,9 @@ SDS100 Monitor is installed as a Debian package, which apt sets up together with
 1. Download `sds100-monitor_<version>_all.deb` from the project's releases page, **github.com/jmlynchjr/SDS-MONITOR/releases**.
 2. In a terminal, in the folder you downloaded it to, run:
 
-   `sudo apt install ./sds100-monitor_1.2.20_all.deb`
+   `sudo apt install ./sds100-monitor_26.12.13c_all.deb`
 
-   (use the version you downloaded). apt also installs PyQt6 and pyserial if they're missing, and Qt Multimedia and `ffmpeg`, which PC audio capture needs (chapter 9).
+   (use the version you downloaded). apt also installs PyQt6 and pyserial if they're missing, and the recommended packages: Qt Multimedia and `ffmpeg`, which PC audio capture needs (chapter 9), and `python3-numpy`, `rtl-sdr` and `alsa-utils`, which weather alerts from an SDR need (chapter 20).
 
 3. Start **SDS100 Monitor** from the application menu, or run `sds100-monitor` in a terminal.
 
@@ -110,6 +114,8 @@ The program is installed in `/opt/sds100-monitor`, with the launcher `/usr/bin/s
 **Updating:** **Help → Check for Updates…** finds and installs new versions (chapter 23). You can also install a newer .deb the same way as above.
 
 **Removing:** `sudo apt remove sds100-monitor`. Your data stays.
+
+**Version numbers.** Up to 1.2.22 versions were numbered in sequence. Since December 2026 a version is the date it was built, year, month and day, with a letter for each build that day: **26.12.13c** is the third build of 13 December 2026. Later dates are always newer, and apt and **Check for Updates** understand both kinds, so 26.12.11a counts as newer than 1.2.22.
 
 > [!NOTE]
 > apt may print *Download is performed unsandboxed as root… couldn't be accessed by user '_apt'*. That's harmless: apt reads the file as root because its restricted user can't enter your home folder. The installation completes normally.
@@ -576,6 +582,21 @@ The window reopens at start-up if it was open when you quit. If the scanner refu
 > [!TIP]
 > To show what the scanner sends during a feature that isn't working as expected, tick **XML replies** (and **Status polls** if needed), use the feature for a few seconds, then **SAVE…** the log.
 
+### Mass Storage mode
+
+To reach the scanner's SD card from the PC, the scanner normally has to be unplugged and plugged in again to choose **Mass Storage**. **Modes → Mass Storage Mode…** does it without touching the scanner.
+
+1. Choose how long: **For** a number of minutes (up to 120), or **Until the scanner is switched off and on**.
+2. Press **Switch to Mass Storage**. The Monitor disconnects, the scanner restarts as a USB drive, and the drive appears on the PC (in Dolphin, under Devices).
+3. When you're done, **eject the drive** (Dolphin: the ⏏ next to it).
+
+When the time is up the scanner goes back to Serial Port mode by itself, and the Monitor connects again. With **Until the scanner is switched off and on**, switch it off and on, then press **CONNECT**. The status bar shows how long is left, and **Modes → Mass Storage Mode…** can end it early.
+
+SDS-Manager has the same command (0.1.46 or later). If the Monitor is connected, SDS-Manager asks the Monitor to do it, so the two don't fight over the port.
+
+> [!CAUTION]
+> Eject the drive before the time is up. If the scanner goes back to Serial Port mode while files are still being written to the card, they can be damaged.
+
 ## 7. Scanner Tools
 
 **View → Scanner Tools…** (or **Tools → Scanner → Scanner Tools…**) opens a window with six tabs.
@@ -652,6 +673,17 @@ Unit rules with "is exactly" match on the unit number, so they keep working afte
 
 Whether alerts show a **desktop notification**, play a **sound**, and the **repeat interval** are set in **Tools → Settings… → Alerts** (**SETTINGS…** on this tab opens it). **SOUNDS…** chooses what each kind of alert plays (Alert sounds, chapter 12), and **PHONE ALERTS…** sends alerts to your phone as well (chapter 12).
 
+### FCC License Lookup
+
+**Tools → FCC License Lookup…** finds who is licensed to use a frequency near you, from the FCC's own licence data. It works offline once the data is downloaded. Right-click a reception and choose **Look Up in FCC Licenses…** to look up its frequency straight away.
+
+**Getting the data (once).** Enter your state, and any neighbouring ones, for example `SC, NC, GA`, and press **Download and Import…**. The Monitor downloads the FCC's Private Land Mobile file (police, fire, EMS, public works and businesses). It's a large download, so it can take a while. It then keeps only the licences in those states. **Import Again** reads the downloaded file again for other states, without downloading it again. To bring the data up to date, download it again now and then; the window shows how old it is.
+
+**Searching.** Enter a frequency (for example `154.4300`) and a distance, and press **Search**. **Use GPS / Scanner** takes your position from the GPS or the scanner's location (chapter 17). The table lists the licences on that frequency, nearest first: distance, call sign, licensee, frequency, station class and location. Double-click a licence to open it on the FCC's site.
+
+> [!NOTE]
+> Trunked systems are licensed by their control and voice channels, so a talkgroup has no licence of its own. Look up the system's frequencies instead. Federal agencies aren't in the FCC's data at all.
+
 ### Working with SDS-Manager
 
 [SDS-Manager](https://github.com/jmlynchjr/SDS-Manager) is a separate program for the scanner's Favorites Lists and settings. When both are installed:
@@ -659,7 +691,8 @@ Whether alerts show a **desktop notification**, play a **sound**, and the **repe
 - right-click a reception, or the Scanner Information panel, for **Edit in Manager…** (opens that channel or talkgroup in SDS-Manager) and **Add to Favorites List in Manager…** (adds what you heard to a list of your choice). The same two are in **Tools**. Requests go only to SDS-Manager on this computer;
 - **Tools → Check Heard Talkgroups in SDS-Manager…** opens SDS-Manager's *Check Heard Talkgroups with RadioReference* (SDS-Manager 0.1.40 or later) for the last 30 days: the talkgroups the Monitor heard that your Favorites Lists don't have, or have with no name, with names from RadioReference to add them with. The reports have a link to it too (chapter 22);
 - quick key names, number tags and scan profiles come from SDS-Manager, and reload by themselves when it saves;
-- the Scanner Information panel warns when the scanner is out of date (chapter 5).
+- the Scanner Information panel warns when the scanner is out of date (chapter 5);
+- SDS-Manager's **Mass Storage** command goes through the Monitor while it is connected (chapter 6).
 
 The Monitor only reads SDS-Manager's shared file (`~/.local/share/sds100-database-favorites-manager/monitor-keys.json`); it never changes SDS-Manager's configurations itself.
 
@@ -887,6 +920,24 @@ Tap **LISTEN** each time the page opens: phones only start sound from a tap.
 > [!NOTE]
 > If the phone can't open the page, a firewall on the PC may be blocking the port: `sudo ufw allow from 192.168.0.0/16 to any port 8460 proto tcp`, and the same from `100.64.0.0/10` for Tailscale. The settings page shows this command with your port.
 
+### Streaming to Broadcastify or Icecast
+
+**Tools → Streaming…** (**Tools → Settings… → Streaming**) sends what PC audio capture hears, or the SDS200's network audio, to a streaming server: a **Broadcastify** feed, or any **Icecast** or **Shoutcast** server. The channel being heard becomes the stream's title, so listeners see what's on. PC audio capture must be on (Setup, above); recording doesn't have to be.
+
+| Setting | What it does |
+|---|---|
+| **Stream to the server** | Off to begin with. |
+| **Server type** | **Icecast 2** for Broadcastify and most servers, or **Shoutcast 1** for an old server. |
+| **Address**, **Port**, **Mount**, **User name**, **Password** | From your feed's details. On Broadcastify: *My Feeds → Technical Details*. The user name is normally `source`. |
+| **Bit rate**, **Sample rate** | Broadcastify asks for **16 kbps** at **22.05 kHz**, mono. |
+| **Name**, **Description**, **Genre**, **public directory** | What the server shows about the stream. |
+| **Send what is being heard as the title** | The title while a call is heard, from **Title**: for example `{system} - {department} - {channel}`, which can also use `{frequency}`, `{talkgroup}` and `{unit}`. **While quiet** is the title between calls (*Scanning*). |
+
+The page shows the stream's status: connected, how long for, and any error from the server, such as a wrong password or a mount already in use. If the connection drops, the Monitor connects again by itself, waiting a little longer each time (up to a minute). Encoding needs `ffmpeg`.
+
+> [!TIP]
+> Broadcastify wants a feed to run all the time. See *Running it unattended* (chapter 25) for a PC or Raspberry Pi that stays on.
+
 ### SDRTrunk as a second receiver
 
 **SDRTrunk** is a free program that decodes trunked radio systems with SDR dongles. **Tools → Settings… → SDRTrunk** lets it send its calls to the Monitor, the same way it sends them to Rdio Scanner, so it works as a second receiver beside the scanner. Calls only SDRTrunk heard are added to the history; calls the scanner heard too are merged with the scanner's call.
@@ -927,6 +978,8 @@ While the scanner is connected, an SDRTrunk call waits up to 10 seconds for the 
 2. In GQRX's **Audio** panel, press **UDP**, so GQRX sends its audio to this PC on port 7355. Leave its UDP stereo option off.
 3. Set GQRX's **squelch** just above the noise; the **A** button beside it does this. With the squelch off, the signal is always "open" and nothing is logged; the Monitor's page warns about that.
 4. In the Monitor, open **Tools → Settings… → GQRX**, tick **Log and record what GQRX hears**, and press **Apply**. The page then shows what GQRX is tuned to, its signal and squelch in dBFS, whether the squelch is open, and whether audio is arriving.
+
+**The connection.** The Monitor connects to GQRX's remote control for each reading, a few milliseconds four times a second, and hangs up in between. GQRX 2.17 crashes if its Remote control is turned off while a program is connected, so staying connected only briefly makes that very unlikely. While GQRX scans for the Monitor, it keeps one connection; stop the scan before turning off GQRX's Remote control.
 
 **What counts as a reception.** A reception starts when the signal reaches GQRX's squelch level and ends once it has stayed below it for **Ends after** (2 seconds). That keeps SSB speech, which dips between words, in one piece. A reception shorter than **Shortest reception** (1 second) isn't logged. A station on the air all the time, such as a broadcast, is split into pieces of **Longest piece** (5 minutes). Tuning GQRX to another frequency ends a reception.
 
@@ -1103,7 +1156,7 @@ One recording often holds several transmissions: the scanner stays on a talkgrou
 
 #### As its own window
 
-Floating, the panel has no window frame: drag its title bar to move it, and the grip in the bottom-right corner to resize it. Its float button (or a double-click on the title bar) docks it in the main window, under the other panels rather than as one more tab; the same button floats it again. Where it was, and its size, are remembered.
+Floating, the panel has no window frame: drag its title bar to move it, and the grip in the bottom-right corner to resize it. Moving it works on every desktop: on Wayland (GNOME, KDE and others) and X11 the window manager moves it, and on an X11 window manager that can't, the Monitor moves it itself. Its float button (or a double-click on the title bar) docks it in the main window, under the other panels rather than as one more tab; the same button floats it again. Where it was, and its size, are remembered.
 
 - **Stay on top of other windows** (on to begin with) keeps it above other programs, for example over a full-screen browser.
 - **Opacity** makes it partly see-through, so what is behind it shows.
@@ -2066,7 +2119,7 @@ In the CRT modes faint horizontal lines are drawn over the main window, like an 
 **Full screen** (**F11**, or **View → Full Screen**) makes the main window fill the screen; F11 again goes back.
 
 **Show the title bar** (**Ctrl+Shift+T**, or **View → Show Title Bar**) turns the window's title bar off or on. Without it:
-- drag the menu bar's empty space, or the theme's frame, to move the window;
+- drag the menu bar's empty space, or the theme's frame, to move the window (on any desktop, Wayland or X11);
 - double-click the menu bar's empty space to maximize the window or put it back;
 - drag the grip in the bottom-right corner to resize it.
 
@@ -2117,7 +2170,7 @@ The **Modes** menu runs two of the scanner's special modes from the PC, with ale
 
 **SAME group names.** The scanner has no command that lists its SAME groups, but while a SAME mode runs it reports the group's name. So the first time you start each group from the program, its name is learned and shown from then on, on the buttons and in **Modes → Weather** (for example *Weather Alert: Same 1 – GRVL*). **Tools → Settings… → Weather and Tone-Out** lets you type your own names (kept over the scanner's), or clear one so it's learned again.
 
-**Weather Alert Priority** keeps the scanner checking the weather channels for alerts while it scans your lists, without starting an alert mode. **PRIORITY ON**, **PRIORITY OFF** and **CHECK** in the window (or **Modes → Weather → Weather Alert Priority** / **Check Weather Alert Priority**) set or read it through the scanner's Weather menu, the same way the Close Call mode is set. If your firmware words the menu differently, the program says what it found and opens **Scanner Menu** so you can finish there.
+**Weather Alert Priority** keeps the scanner checking the weather channels for alerts while it scans your lists, without starting an alert mode. Each check interrupts what the scanner is receiving, so calls are clipped. With an SDR for weather alerts (next section) it can stay off. **PRIORITY ON**, **PRIORITY OFF** and **CHECK** in the window (or **Modes → Weather → Weather Alert Priority** / **Check Weather Alert Priority**) set or read it through the scanner's Weather menu, the same way the Close Call mode is set. If your firmware words the menu differently, the program says what it found and opens **Scanner Menu** so you can finish there.
 
 When an alert comes in (the scanner opens its audio, or shows an alert pop-up), the program shows a **desktop notification**, sends a **phone alert** if you've set them up (chapter 12), and logs it with the scanner's alert text. Repeats of the same alert are held back for 10 minutes. Whether weather alerts and Tone-Out pages alert on the PC and phone at all is set in **Tools → Settings… → Weather and Tone-Out** (**ALERT SETTINGS…** in the window); both are on to begin with.
 
@@ -2125,6 +2178,33 @@ If an alert is logged but not shown or sent, the window and the status bar say w
 
 > [!TIP]
 > NOAA tests the alert tone every Wednesday, usually between 11 am and noon local time. That's a good time to check that alerts reach you.
+
+### Weather alerts from an SDR (SAME)
+
+The Monitor can decode NOAA Weather Radio alerts (SAME) itself, with a cheap RTL-SDR dongle of its own. The scanner can then scan with Weather Alert Priority off, so no calls are clipped, and still nothing is missed.
+
+**You need:** an RTL-SDR that nothing else uses. readsb, GQRX and SDRTrunk each hold their own. Any RTL-SDR receives 162 MHz well, and a simple vertical antenna about 46 cm (18 in) long works. You also need `rtl-sdr`, `python3-numpy` and `alsa-utils` (`sudo apt install rtl-sdr python3-numpy alsa-utils`); the package recommends them.
+
+**Setting it up:** **Tools → Settings… → Weather alerts (SAME)**:
+
+| Setting | What it does |
+|---|---|
+| **Decode weather alerts** | Off to begin with. |
+| **NOAA Weather Radio frequency** | One of the seven, 162.400 to 162.550 MHz, with their WX channel numbers. Your transmitter's frequency is listed by county at weather.gov/nwr. |
+| **SDR** | The RTL-SDRs plugged in, by serial number, so it stays the same dongle when others are plugged in. |
+| **SDR gain** | **Automatic**, or a gain in dB. |
+| **Frequency correction** | In ppm, only for a dongle that is off frequency. RTL-SDR Blog dongles need 0. |
+| **Alert on** | Everything except tests (to begin with), warnings, watches and emergencies, warnings and emergencies only, or everything, tests too. |
+| **Counties** | One per line: a FIPS code (`045045`) or a name (`Greenville SC`). Empty means every county. A statewide alert counts for every county in that state. |
+| **Play alerts aloud** | On to begin with: for an alert you alert on, the attention tone and the spoken message play through this PC's speakers, until the end-of-message. |
+| **Record and transcribe the spoken message** | On to begin with. |
+
+The page's **Status** line shows the frequency and SDR, and the **audio level** while it is receiving: around −10 to −30 dBFS means the weather radio is coming through. It also says when something is wrong: the SDR is in use by another program, isn't plugged in, or `rtl_fm` isn't installed. If `rtl_fm` stops, the Monitor tries again every 30 seconds.
+
+**What happens with an alert.** The header is sent three times; the Monitor reads it even through noise, and compares the copies to correct errors. Every alert is logged in this chapter's window as *Weather alert (SAME)*, with the event, the counties by name, how long it lasts and who sent it, for example *Tornado Warning for Greenville County, SC; Spartanburg County, SC until 13:35 (KGSP/NWS, National Weather Service)*. Alerts for your counties and events also show a desktop notification, send a phone alert (category *Weather alert*), and play aloud. The spoken message is recorded into the reception history as **NOAA Weather Radio**, with the event as the channel, and transcribed like any call. The same alert sent again within 15 minutes is a rebroadcast, not a new alert.
+
+> [!NOTE]
+> If two dongles have the same serial number (cheap ones often have `00000001`), the page says so: they can't be told apart. Plug in only one and give it a new serial with `rtl_eeprom -s 00000003`, then plug it in again.
 
 ### Tone-Out
 
@@ -2317,7 +2397,7 @@ Use **Raspberry Pi OS 64-bit, with desktop** (Bookworm or newer), on a good micr
 
 3. Download `sds100-monitor_<version>_all.deb` on the Pi (from the releases page in its web browser, or copy it over), and install it in a terminal, in the folder you downloaded it to:
 
-   `sudo apt install ./sds100-monitor_1.2.20_all.deb`
+   `sudo apt install ./sds100-monitor_26.12.13c_all.deb`
 
    The package is the same one as for a PC: it's pure Python, marked *all* for every processor.
 
@@ -2446,6 +2526,9 @@ All data is kept in your home folder, mostly under `~/SDS100Monitor`. Everything
 | `~/SDS100Monitor/geocode_cache.json` | Cached address lookups |
 | `~/SDS100Monitor/mode_alerts/mode_alerts_YYYY-MM-DD.csv` | Weather and Tone-Out alerts (chapter 20) |
 | `~/SDS100Monitor/mode_alerts/problems.log` | Why a Weather or Tone-Out alert wasn't shown or sent (chapter 20) |
+| `~/SDS100Monitor/audio/YYYY-MM-DD/HHMMSS_<event>_wx.mp3` | Weather alert messages recorded from the SDR (chapter 20) |
+| `~/SDS100Monitor/fcc/` | The FCC licence data: the downloaded `l_LMpriv.zip` and `fcc_licenses.sqlite` (chapter 7) |
+| `~/SDS100Monitor/errors.log` | Program errors that were caught and survived (chapter 28) |
 | `~/SDS100Monitor/ten_codes.json` | Your ten-code lists (chapter 21) |
 | `~/SDS100Monitor/ai/` | What the AI assistant wrote: incident and day summaries, and suggested corrections with their originals (chapter 10) |
 | `~/SDS100Monitor/learning/learned.json` | Word fixes and talkgroup names learned from your corrections (chapter 10) |
@@ -2558,6 +2641,12 @@ Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is o
 
 **A weather alert was logged but nothing reached the desktop or phone.** Look in `~/SDS100Monitor/mode_alerts/problems.log` or the status bar, which say why (chapter 20). Check that **A weather alert is received** is ticked in **Settings → Weather and Tone-Out**, and that **Weather alerts** is ticked in **Settings → Phone alerts**. Version 1.1.116 fixed alerts being stopped by hidden characters in the scanner's alert text; update if you have an older version.
 
+**Weather alerts from the SDR (chapter 20) never come.**
+- Look at the **Status** line in **Settings → Weather alerts (SAME)**. *In use by another program* means another program has that dongle: choose another, or stop that program. *Isn't plugged in* means the serial number chosen isn't found.
+- With no audio level showing, untick **Decode weather alerts** and test the dongle by hand: `rtl_fm -d <serial> -f 162550000 -M fm -s 48000 - | aplay -t raw -f S16_LE -r 48000 -c 1` (use your frequency). You should hear the weather radio.
+- Check **Alert on** and **Counties**: an alert outside them is logged but not alerted.
+- NOAA tests every Wednesday between 11 am and noon (a *Required Weekly Test*). To see it, choose **Everything, tests too** for that day.
+
 **An alert makes no sound, or only a beep.**
 - Check that **Play a sound with alerts** is ticked in **Tools → Settings… → Alert sounds**, and that the alert's sound isn't None or its volume 0%.
 - Press **TEST** on that alert. The line under the list says what happened, for example that a file wasn't found.
@@ -2605,6 +2694,12 @@ Press **BACK UP…** and choose where to save it: `~/SDS100Monitor/backups` is o
 **No words are underlined.** Only calls transcribed with version 1.2.14 or later have word confidence: press **TRANSCRIBE AGAIN**. Check **Mark them in the Transcription window and the Live Transcript** in Settings → AI assistant.
 
 ### Starting, closing and installing
+
+**Something went wrong but the program kept running.** Since 1.2.21, an error in a button or window no longer closes the program. It is written to `~/SDS100Monitor/errors.log` instead. If something doesn't work as it should, that file shows why; please include it when you report a problem.
+
+**GQRX crashes when you turn off its Remote control.** That's a bug in GQRX 2.17 when a program is connected at that moment. Since 26.12.12b the Monitor connects only briefly for each reading, so it rarely happens. Stop GQRX scanning first, because a scan stays connected (chapter 9).
+
+**The floating Live Transcript, or the window without its title bar, won't move.** Fixed in 26.12.13c for GNOME on Wayland and for X11 window managers without EWMH support. Update if you have an older version.
 
 **The program sometimes crashes as it starts** (segmentation fault; the system's crash report mentions PipeWire). That was a fault in Qt 6.10's new PipeWire audio backend. Since version 1.1.55 the program uses Qt's PulseAudio backend, which PipeWire also serves. Update to the current version.
 

@@ -76,7 +76,7 @@ def main(out):
     (root / "DEBIAN/control").write_text("\n".join([
         f"Package: {package}", f"Version: {deb_version}", "Architecture: all", "Maintainer: J. Lynch",
         f"Installed-Size: {size}", "Depends: python3 (>= 3.10), python3-pyqt6, python3-serial",
-        "Recommends: python3-pyqt6.qtmultimedia, ffmpeg", f"Conflicts: {other}", f"Replaces: {other}",
+        "Recommends: python3-pyqt6.qtmultimedia, ffmpeg, python3-numpy, rtl-sdr, alsa-utils", f"Conflicts: {other}", f"Replaces: {other}",
         "Section: hamradio", "Priority: optional", "Description: " + description]) + "\n")
     refresh = ("#!/bin/sh\nset -e\ntouch /usr/share/icons/hicolor 2>/dev/null || true\n"
                "if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true; fi\n"
