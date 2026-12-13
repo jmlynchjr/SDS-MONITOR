@@ -141,6 +141,7 @@ class RadioTests(unittest.TestCase):
         log = next(self.tmp.glob("mode_alerts_*.csv")).read_text()
         self.assertIn("Weather alert (SAME)", log)
 
+    @unittest.skipUnless(HAVE_NUMPY, "numpy isn't installed")
     def test_gain_and_correction(self):
         args = self.tmp / "args.json"
         rtl_fm = script(f"""
@@ -156,6 +157,7 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(json.loads(args.read_text()),
                          ["-d", "1", "-f", "162550000", "-M", "fm", "-s", "48000", "-p", "-12", "-g", "38", "-"])
 
+    @unittest.skipUnless(HAVE_NUMPY, "numpy isn't installed")
     def test_sdr_in_use(self):
         rtl_fm = script("""
             import sys
@@ -185,6 +187,18 @@ class RadioTests(unittest.TestCase):
         self.m.settings.setValue("same/enabled", "false")
         w2.start()
         self.assertEqual(w2.status(), "Off.")
+
+    def test_without_numpy_it_says_so(self):
+        old = mon.SameDecoder
+
+        def no_numpy(*a, **k):
+            raise ImportError("No module named 'numpy'")
+        mon.SameDecoder = no_numpy
+        self.addCleanup(setattr, mon, "SameDecoder", old)
+        w = self.radio(["true"])
+        w.start()
+        self.assertIn("sudo apt install python3-numpy", w.problem)
+        self.assertIn("numpy", w.status())
 
     def test_not_your_county_is_silent(self):
         w = self.radio(["true"])
